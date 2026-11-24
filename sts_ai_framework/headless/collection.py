@@ -18,11 +18,12 @@ def canonical(value):
 
 
 class EpisodeWriter:
-    def __init__(self, root, *, role, seed, policy, max_bytes=512*1024*1024):
+    def __init__(self, root, *, role, seed, policy, max_bytes=512*1024*1024, output_root=None):
         self.root = Path(root).resolve()
         gate = self.root / "ALLOW_COLLECTION"
         if not gate.is_file() or gate.is_symlink(): raise ValueError("Expected explicit local collection gate")
-        self.directory = self.root / "episodes"; self.directory.mkdir(exist_ok=True)
+        self.directory = (self.root if output_root is None else Path(output_root)) / "episodes"
+        self.directory.mkdir(exist_ok=True)
         self.episode_id = uuid.uuid4().hex; self.role = role; self.seed = seed
         self.pending = self.directory / (self.episode_id + ".jsonl.gz.part")
         self.stream = gzip.open(self.pending, "wt", encoding="utf-8", compresslevel=1)

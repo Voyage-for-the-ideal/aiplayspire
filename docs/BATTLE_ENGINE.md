@@ -52,3 +52,25 @@ Maven JNI 契约和隔离的游戏实战见[实机步骤](../AUTOFIGHT.md)。Lin
 5. `python -m battle_engine.tools.native_gate --manifest a10.json --baseline baseline.json --candidate candidate.json --baseline-batch baseline-batch.json --candidate-batch candidate-batch.json --output decision.json`。胜率差点估计须非负，95% 区间下界至少 −2 个百分点；共同获胜局的失血和用药不得恶化。在未完成率、整局胜率和终局楼层无退步的前提下，每小时有效完整局数还须增加。不自动发布候选。
 
 引擎角色和机制覆盖记录见 [NATIVE_CHARACTER_SUPPORT.md](NATIVE_CHARACTER_SUPPORT.md)；[旧架构报告](BATTLE_ENGINE_HISTORICAL.md)中的端口和命令不再是启动方式。
+
+## A10 非战斗价值规则配对
+
+`--value-rule` 默认是 `legacy`。仅实验用的 `reach34-v1` 在 34 层前使用
+`(E[终止楼层] + 3 P(碎心) + 8 P(到达 34 层)) / 68`，之后恢复旧分数。
+只切换 V4 推理评分；地图、战斗、checkpoint、规则动作保持不变。
+
+从本地 `.env` 的 `STS_VALUE_CHECKPOINT` 文件取得 SHA-256，只传哈希，不复制 `.env`。
+在已同步实验源码的当前服务器运行：
+
+```bash
+W="$(realpath -e /home/ubuntu/headless-spire-poc/current-collector)"
+bash "$W/repo/deploy/headless/run-value-ab.sh" --model-sha256 <本地模型SHA256>
+bash "$W/repo/deploy/headless/run-value-ab.sh" --model-sha256 <本地模型SHA256> --run
+```
+
+第一条只预检；其他采集任务仍在运行时退出。第二条以两条单核采集路先跑四职业各一对冒烟，
+通过后才跑独立的 80 对 A10 正式种子。正式种子按职业平衡 A→B／B→A 次序，不用冒烟结果调权重。
+报告和轨迹保存在当前项目的 `reports/value-ab/<批次>/`，不接入训练；结束后收回实验创建的许可。
+`comparison.json` 分列终局楼层差及二幕 Boss 通过率差。楼层只比较两臂都验证终局的对局；
+Boss 通过以已独立回放的击杀回执为准。中止前已击杀仍算通过，其余未知单列。
+同时保留完整种子表、小样本的配对区间和逐局凭证；结果不自动发布为默认策略。

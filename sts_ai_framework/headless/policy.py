@@ -2,17 +2,19 @@
 import copy
 import json
 
+from selectcard.src.value_rules import ValueRule
+
 from ..llm_agent_parts.event_expectimax import generated_card_choice, score_choice
 from ..llm_agent_parts.value_payload import value_state_payload
 from ..routing.planner import RoutePlanner
 
 
 class HeadlessValuePolicy:
-    def __init__(self, model_path):
+    def __init__(self, model_path, *, value_rule=ValueRule.LEGACY):
         import torch
         from selectcard.src.inference import STSInferenceEngine
         torch.set_num_threads(1)
-        self.engine = STSInferenceEngine(model_path)
+        self.engine = STSInferenceEngine(model_path, value_rule=value_rule)
         self.router = RoutePlanner()
         self._match_memory = {}
         self._skipped_rewards = set()
