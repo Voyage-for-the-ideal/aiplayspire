@@ -28,17 +28,19 @@ from .replay import verify_replay
 
 A, B = ValueRule.LEGACY.value, ValueRule.REACH34.value
 ARMS = (A, B)
+CANDIDATES = (B, ValueRule.REACH34_V2.value)
 PERMITS = ('ALLOW_RUN_SMOKE', 'ALLOW_COLLECTION')
 SEARCH = {'search_policy': 'legacy', 'search_profile': 'DEEP',
           'max_expansions': 15000, 'timeout_ms': 0}
 
 
-def schedule(smoke=False):
+def schedule(smoke=False, *, candidate=B):
+    arms = (A, candidate)
     base = 202611240349000 if smoke else 202611240340000
     return [
         dict(role=role, seed=base + round_no * 4 + index,
              lane=(round_no + index) % 2,
-             order=list(ARMS if (round_no // 2 + index) % 2 == 0 else ARMS[::-1]))
+             order=list(arms if (round_no // 2 + index) % 2 == 0 else arms[::-1]))
         for round_no in range(1 if smoke else 20)
         for index, role in enumerate(agent.ROLES)
     ]
@@ -192,14 +194,15 @@ def paired_stats(groups):
                 else 'not_resolved')
 
 
-def summarize(pairs):
+def summarize(pairs, *, candidate=B):
+    rules = (A, candidate)
     delta_floor, delta_boss, both_entered = (defaultdict(list) for _ in range(3))
-    arms = {arm: Counter() for arm in ARMS}
-    common = {arm: Counter() for arm in ARMS}
+    arms = {arm: Counter() for arm in rules}
+    common = {arm: Counter() for arm in rules}
     for pair in pairs:
-        a, b = (pair['arms'][arm] for arm in ARMS)
+        a, b = (pair['arms'][arm] for arm in rules)
         role = pair['role']
-        for arm, row in zip(ARMS, (a, b)):
+        for arm, row in zip(rules, (a, b)):
             arms[arm][row['boss']] += 1
             arms[arm]['aborted'] += row['status'] == 'aborted'
         if a['terminal_floor'] is not None and b['terminal_floor'] is not None:
@@ -207,11 +210,11 @@ def summarize(pairs):
         if 'unknown' not in (a['boss'], b['boss']):
             diff = int(b['boss'] == 'pass') - int(a['boss'] == 'pass')
             delta_boss[role].append(diff)
-            for arm, row in zip(ARMS, (a, b)):
+            for arm, row in zip(rules, (a, b)):
                 common[arm]['known_passes'] += row['boss'] == 'pass'
             if a['entered_boss'] and b['entered_boss']:
                 both_entered[role].append(diff)
-                for arm, row in zip(ARMS, (a, b)):
+                for arm, row in zip(rules, (a, b)):
                     common[arm]['both_entered_passes'] += row['boss'] == 'pass'
     counts = {}
     for arm, c in arms.items():
@@ -224,12 +227,12 @@ def summarize(pairs):
                 act2_boss=paired_stats(delta_boss), act2_boss_both_entered=paired_stats(both_entered))
 
 
-def run_lane(root, out, cases, core):
+def run_lane(root, out, cases, core, *, candidate=B):
     os.sched_setaffinity(0, {core})
     signal.signal(signal.SIGINT, agent.request_stop)
     signal.signal(signal.SIGTERM, agent.request_stop)
     collectors = {}
-    for arm in ARMS:
+    for arm in (A, candidate):
         output = out / arm
         output.mkdir()
         collectors[arm] = agent.HeadlessCollector(root, str(root / 'tools/start-session.sh'),
@@ -241,7 +244,7 @@ def run_lane(root, out, cases, core):
             agent.save_json(out / arm / f"{case['seed']}.json", result)
 
 
-def run_phase(root, out, cases, cpus, model_sha):
+def run_phase(root, out, cases, cpus, model_sha, *, candidate=B):
     out.mkdir()
     agent.save_json(out / 'schedule.json', cases)
     children = []
@@ -250,7 +253,8 @@ def run_phase(root, out, cases, cpus, model_sha):
             lane_dir = out / f'lane{lane}'
             lane_dir.mkdir()
             command = [sys.executable, '-m', 'sts_ai_framework.headless.value_ab', '--root', str(root),
-                       '--lane', str(lane), '--phase-dir', str(out), '--cpu', str(core)]
+                       '--lane', str(lane), '--phase-dir', str(out), '--cpu', str(core),
+                       '--candidate', candidate]
             with (lane_dir / 'runner.log').open('x', encoding='utf-8') as log:
                 children.append(subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT))
         while any(child.poll() is None for child in children):
@@ -270,7 +274,7 @@ def run_phase(root, out, cases, cpus, model_sha):
     for case in cases:
         lane_dir = out / f"lane{case['lane']}"
         rows, starts = {}, {}
-        for arm in ARMS:
+        for arm in (A, candidate):
             result = json.loads((lane_dir / arm / f"{case['seed']}.json").read_text(encoding='utf-8'))
             rows[arm], starts[arm], policy = read_attempt(result, case, arm, lane_dir, model_sha,
                                                            root / 'native-bin/battle-engine-worker')
@@ -281,11 +285,11 @@ def run_phase(root, out, cases, cpus, model_sha):
         verified_start = all(start is not None for start in starts.values())
         if verified_start:
             matcher = SeededMatcher()
-            matcher.match(starts[A], starts[B])
+            matcher.match(starts[A], starts[candidate])
             for key in ('observedKeys', 'act_boss', 'dialogOptions', 'dialogOptionEnabled'):
-                matcher.compare(starts[A].get(key), starts[B].get(key), key)
+                matcher.compare(starts[A].get(key), starts[candidate].get(key), key)
         pairs.append({**case, 'start_matched': verified_start, 'arms': rows})
-    report = {**summarize(pairs), 'pairs': pairs, 'common_policy': common_policy}
+    report = {**summarize(pairs, candidate=candidate), 'pairs': pairs, 'common_policy': common_policy}
     agent.save_json(out / 'comparison.json', report)
     return report
 
@@ -294,17 +298,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--model-sha256')
+    parser.add_argument('--candidate', choices=CANDIDATES, default=B)
     parser.add_argument('--run', action='store_true', help='Launch smoke and then the frozen comparison; otherwise preflight only')
     parser.add_argument('--lane', type=int, choices=(0, 1), help=argparse.SUPPRESS)
     parser.add_argument('--phase-dir', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--cpu', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = args.root.resolve(strict=True)
+    candidate = args.candidate
     if args.lane is not None:
         cases = json.loads((args.phase_dir / 'schedule.json').read_text(encoding='utf-8'))
-        if cases != schedule(smoke=args.phase_dir.name == 'smoke'):
+        if cases != schedule(smoke=args.phase_dir.name == 'smoke', candidate=candidate):
             raise ValueError('A/B schedule changed')
-        run_lane(root, args.phase_dir / f'lane{args.lane}', [c for c in cases if c['lane'] == args.lane], args.cpu)
+        run_lane(root, args.phase_dir / f'lane{args.lane}', [c for c in cases if c['lane'] == args.lane],
+                 args.cpu, candidate=candidate)
         return
     if args.model_sha256 is None:
         parser.error('--model-sha256 from the local .env checkpoint is required')
@@ -315,7 +322,8 @@ def main(argv=None):
     model_sha = args.model_sha256.lower()
     frozen = frozen_inputs(root, model_sha)
     if not args.run:
-        print(json.dumps({'status': 'ready', 'model_sha256': model_sha, 'search': SEARCH, 'cpus': cpus}))
+        print(json.dumps({'status': 'ready', 'model_sha256': model_sha, 'search': SEARCH,
+                          'cpus': cpus, 'rules': [A, candidate]}))
         return
     # Preserve scoped permits even if the supervisor receives SIGTERM.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -324,11 +332,12 @@ def main(argv=None):
         batch = root / 'reports/value-ab' / uuid.uuid4().hex
         batch.mkdir(parents=True)
         print(f'A/B reports: {batch}', flush=True)
+        smoke_cases, formal_cases = schedule(True, candidate=candidate), schedule(candidate=candidate)
         agent.save_json(batch / 'manifest.json', {'ascension': 10, 'model_sha256': model_sha,
-            'files_sha256': frozen, 'cpus': cpus, 'search': SEARCH, 'rules': list(ARMS),
-            'smoke': schedule(True), 'formal': schedule(), 'evaluation_only': True})
+            'files_sha256': frozen, 'cpus': cpus, 'search': SEARCH, 'rules': [A, candidate],
+            'smoke': smoke_cases, 'formal': formal_cases, 'evaluation_only': True})
         with scoped_permits(root, batch.name):
-            smoke = run_phase(root, batch / 'smoke', schedule(True), cpus, model_sha)
+            smoke = run_phase(root, batch / 'smoke', smoke_cases, cpus, model_sha, candidate=candidate)
             if (not all(pair['start_matched'] and all(row['value_decisions'] > 0
                     for row in pair['arms'].values()) for pair in smoke['pairs'])
                     or any(counts['aborted'] == 4 for counts in smoke['arms'].values())):
@@ -336,7 +345,7 @@ def main(argv=None):
             check_idle(root, own_permits=True)
             if frozen_inputs(root, model_sha) != frozen:
                 raise ValueError('Runtime inputs drifted after smoke')
-            formal = run_phase(root, batch / 'formal', schedule(), cpus, model_sha)
+            formal = run_phase(root, batch / 'formal', formal_cases, cpus, model_sha, candidate=candidate)
             if frozen_inputs(root, model_sha) != frozen or formal['common_policy'] != smoke['common_policy']:
                 raise ValueError('Runtime or policy drifted during the comparison')
         agent.save_json(batch / 'comparison.json', formal)

@@ -58,6 +58,8 @@ Maven JNI 契约和隔离的游戏实战见[实机步骤](../AUTOFIGHT.md)。Lin
 `--value-rule` 默认是 `legacy`。仅实验用的 `reach34-v1` 在 34 层前使用
 `(E[终止楼层] + 3 P(碎心) + 8 P(到达 34 层)) / 68`，之后恢复旧分数。
 只切换 V4 推理评分；地图、战斗、checkpoint、规则动作保持不变。
+第二档 `reach34-v2` 把 8 改为 24、分母改为 84；加 `--candidate reach34-v2`
+即与 `legacy` 比较。两档共用种子表，调权重后的同种子结果用于探索，不当作独立留出验证。
 
 从本地 `.env` 的 `STS_VALUE_CHECKPOINT` 文件取得 SHA-256，只传哈希，不复制 `.env`。
 在已同步实验源码的当前服务器运行：

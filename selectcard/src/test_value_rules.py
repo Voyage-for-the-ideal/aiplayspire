@@ -17,6 +17,19 @@ except ImportError:
 
 
 class ValueRulesTest(TestCase):
+    def test_24_floor_weight_flips_a_more_expensive_tradeoff_only_before_34(self):
+        candidates = [
+            dict(expected_floor=30., heart_probability=0.05, reach_34=0.4),
+            dict(expected_floor=28.5, heart_probability=0.05, reach_34=0.5),
+        ]
+        for d in candidates:
+            d['value'] = (d['expected_floor'] + 3 * d['heart_probability']) / 60
+        self.assertEqual(max(range(2), key=lambda i: ValueRule.REACH34.score(33, candidates[i])), 0)
+        self.assertEqual(max(range(2), key=lambda i: ValueRule.REACH34_V2.score(33, candidates[i])), 1)
+        self.assertAlmostEqual(ValueRule.REACH34_V2.score(33, candidates[1]),
+                               (28.5 + 3 * 0.05 + 24 * 0.5) / 84)
+        self.assertEqual(ValueRule.REACH34_V2.score(34, candidates[1]), candidates[1]['value'])
+
     def test_candidate_ranking_flips_and_reverts_at_floor_34(self):
         choices = [
             {'expected_floor': 30., 'heart_probability': 0.05, 'reach_34': 0.4},

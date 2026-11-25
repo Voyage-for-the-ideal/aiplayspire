@@ -30,6 +30,19 @@ class ValueABTest(unittest.TestCase):
         blocks = Counter((c['role'], c['lane'], tuple(c['order'])) for c in main)
         self.assertEqual(list(blocks.values()), [5] * 16)
 
+    def test_v2_changes_only_the_candidate_arm(self):
+        candidate = 'reach34-v2'
+        for smoke in (False, True):
+            old, new = ab.schedule(smoke), ab.schedule(smoke, candidate=candidate)
+            self.assertEqual(len(old), len(new))
+            for before, after in zip(old, new):
+                self.assertEqual(after, {**before, 'order': [candidate if a == ab.B else a for a in before['order']]})
+        result = dict(boss='pass', terminal_floor=35, entered_boss=True, status='complete')
+        comparison = ab.summarize([{'role': 'IRONCLAD', 'arms': {ab.A: result, candidate: result}}],
+                                  candidate=candidate)
+        self.assertEqual(set(comparison['arms']), {ab.A, candidate})
+        self.assertEqual(comparison['terminal_floor']['mean_delta'], 0)
+
     def test_win_requires_boss_identity_verified_effect_and_survival(self):
         before = boss()
         after = boss(combat_receipt=dict(room_class='MonsterRoomBoss', battle_over=True,
