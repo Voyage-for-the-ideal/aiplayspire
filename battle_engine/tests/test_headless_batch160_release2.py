@@ -111,10 +111,12 @@ class HeadlessRelease2CombatTests(unittest.TestCase):
         r = self.predict()
         self.assertEqual(r["expected_card_uuids"]["hand"], [str(UUID(int=i)) for i in (102, 103)])
 
-    def test_anger_copy_has_permanent_combat_cost_and_fresh_identity(self):
-        self.p["hand"] = [card("Anger", 101, 1, cost_for_turn=0)]
+    def test_anger_copy_keeps_combat_and_turn_costs_and_gets_fresh_identity(self):
+        self.p["hand"] = [card("Anger", 101, 2, cost_for_turn=0)]
         r = self.predict()
-        self.assertEqual([(c["cost"], c["turn_cost"]) for c in r["expected_after"]["discard_pile"]], [(1, 1), (1, 1)])
+        # a15v4pilot01: the generated copy retains the temporary discount;
+        # the played original's Soul clears its temporary cost.
+        self.assertEqual([(c["cost"], c["turn_cost"]) for c in r["expected_after"]["discard_pile"]], [(2, 0), (2, 2)])
         self.assertEqual(r["expected_card_uuids"]["discard_pile"], [None, str(UUID(int=101))])
 
     def test_medical_kit_sets_exhaust_flag_on_the_card(self):

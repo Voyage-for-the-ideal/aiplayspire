@@ -388,9 +388,12 @@ Imported importSelectionSnapshot(const Json &s) {
             else if(id=="After Image" && afterImage>0)check("SelectionAfterImageActionState",Json{{"amount",afterImage}});
             else if(id=="Panache" && panache>0)check("SelectionPanacheActionState",Json{{"amount",panache}});
         }
-        if(info.inkDraw)check("SelectionDrawActionState",Json{{"kind","ink_bottle"},{"amount",1}});
-        if(info.orangePellets)check("SelectionOrangePelletsActionState",Json::object());
-        if(info.letterOpener)check("SelectionLetterOpenerActionState",Json{{"amount",5}});
+        for(const auto &relic:s.at("player_state").at("relics")) {
+            const auto &id=relic.at("relic_id");
+            if(id=="InkBottle" && info.inkDraw)check("SelectionDrawActionState",Json{{"kind","ink_bottle"},{"amount",1}});
+            else if(id=="OrangePellets" && info.orangePellets)check("SelectionOrangePelletsActionState",Json::object());
+            else if(id=="Letter Opener" && info.letterOpener)check("SelectionLetterOpenerActionState",Json{{"amount",5}});
+        }
         need(type(queue[i])=="UseCardActionState","selection_skill_cleanup");
         if(info.juggernautDamage>0)
             need(type(queue[i+1])=="SelectionJuggernautActionState" &&
@@ -415,11 +418,12 @@ Imported importSelectionSnapshot(const Json &s) {
         need(!forethought || (c.at("times_upgraded")<=1 && data.at("hidden").empty() && autoplay.empty()),"forethought_scope");
         need(options.size()>=(forethought && up?1u:2u) && selected.size()<=(forethought && up?10u:1u),"single_hand_counts");
         std::set<std::string> ids{uuid(c)};
-        auto eligible=[&](const CardInstance &card){return task==CardSelectTask::TRUE_GRIT_HAND || task==CardSelectTask::BURNING_PACT_HAND || task==CardSelectTask::NIGHTMARE_HAND || forethought ||
-            (task==CardSelectTask::ARMAMENTS_HAND?card.canUpgrade():card.getType()==CardType::ATTACK || card.getType()==CardType::POWER);};
-        for(const auto &v:options)need(ids.insert(uuid(v)).second && eligible(reader.card(v)),"single_hand_option");
+        for(const auto &v:options)
+            need(ids.insert(uuid(v)).second && headlessSingleHandEligible(task,reader.card(v)),"single_hand_option");
         for(const auto &v:data.at("hidden")){
-            const auto card=reader.card(v);need(ids.insert(uuid(v)).second && !eligible(card),"single_hand_hidden");info.hiddenHand.push_back(card);
+            const auto card=reader.card(v);
+            need(ids.insert(uuid(v)).second && !headlessSingleHandEligible(task,card),"single_hand_hidden");
+            info.hiddenHand.push_back(card);
         }
         for(auto name:{"draw_pile","discard_pile","exhaust_pile"})for(const auto &v:p.at(name))need(ids.insert(uuid(v)).second,"single_hand_duplicate");
         for(const auto &item:autoplay) {
@@ -600,6 +604,7 @@ Imported importSelectionSnapshot(const Json &s) {
                     && !b.player.hasStatus<PS::PEN_NIB>();
             info.headbuttNunchakuEnergy=b.player.hasRelic<R::NUNCHAKU>() && b.player.nunchakuCounter==0;
             const int rage=b.player.getStatus<PS::RAGE>();
+            const int panache=b.player.panacheCounter==5?b.player.getStatus<PS::PANACHE>():0;
             const bool kunai=b.player.hasRelic<R::KUNAI>() && b.player.attacksPlayedThisTurn>0 && b.player.attacksPlayedThisTurn%3==0;
             const bool shuriken=b.player.hasRelic<R::SHURIKEN>() && b.player.attacksPlayedThisTurn>0 && b.player.attacksPlayedThisTurn%3==0;
             std::set<std::string> seen;
@@ -621,6 +626,8 @@ Imported importSelectionSnapshot(const Json &s) {
                     need((k?kunai:shuriken) && state==Json{{"owner_index",-1},{"amount",1}},"headbutt_attack_relic_buff");
                 } else if(name=="SelectionDrawActionState") {
                     once("ink");need(info.inkDraw && state==Json{{"kind","ink_bottle"},{"amount",1}},"headbutt_ink_bottle");
+                } else if(name=="SelectionPanacheActionState") {
+                    once("panache");need(panache>0 && state==Json{{"amount",panache}},"headbutt_panache");
                 } else if(name=="SelectionOrangePelletsActionState") {
                     once("pellets");need(info.orangePellets && state.empty(),"headbutt_orange_pellets");
                 } else if(name=="HeadbuttNunchakuActionState") {
@@ -635,6 +642,7 @@ Imported importSelectionSnapshot(const Json &s) {
             need(present("sharp")==bool(info.sharpHide) && present("remove:Double Tap")==headbuttRemoval
                 && present("remove:Pen Nib")==info.headbuttPenNibRemove && present("rage")==bool(rage)
                 && present("kunai")==kunai && present("shuriken")==shuriken && present("ink")==info.inkDraw
+                && present("panache")==bool(panache)
                 && present("pellets")==info.orangePellets && present("nunchaku")==info.headbuttNunchakuEnergy
                 && present("fan")==info.headbuttOrnamentalBlock && present("penbuff")==info.headbuttPenNibBuff,
                 "headbutt_missing_followup");
@@ -666,6 +674,7 @@ Imported importSelectionSnapshot(const Json &s) {
             auto plain=card;plain["purge_on_use"]=false;
             const int external=q.at("targetIndex");
             need(external>=0 && external<int(s.at("cur_map_node_state").at("monster_data").size()),"headbutt_cleanup_target");
+            const bool horn=queue.size()==cleanupIndex+2 && payload(queue[cleanupIndex+1]).value("kind",std::string())=="gremlin_horn";
             int native=-2;
             if(std::find(out.monsterMap.begin(),out.monsterMap.end(),external)!=out.monsterMap.end()) {
                 native=reader.target(external);
@@ -673,8 +682,8 @@ Imported importSelectionSnapshot(const Json &s) {
                 const auto &monster=s.at("cur_map_node_state").at("monster_data").at(external);
                 // After a lethal hit, Java still points UseCardAction at the
                 // defeated slot. Keep its wire identity, not a substitute
-                // living target. Only ordinary cleanup may be targetless.
-                need(!headbuttDouble && !playingCopy && queue.size()==cleanupIndex+1 &&
+                // living target. The Horn continuation also keeps that slot.
+                need(!headbuttDouble && !playingCopy && (queue.size()==cleanupIndex+1 || horn) &&
                      monster.at("creature").at("current_health")<=0,"headbutt_defeated_cleanup_target");
                 out.headbuttDefeatedTarget=external;
             }
@@ -786,7 +795,8 @@ Imported importSelectionSnapshot(const Json &s) {
             continue;
         }
         if(type(a)=="SelectionAfterImageActionState" || type(a)=="SelectionPanacheActionState") {
-            need(isHeadlessSingleHand(info.cardSelectTask) || isHeadlessFetchGrid(info.cardSelectTask),
+            need(isHeadlessSingleHand(info.cardSelectTask) || isHeadlessFetchGrid(info.cardSelectTask)
+                 || info.cardSelectTask==CardSelectTask::HEADBUTT_GRID && type(a)=="SelectionPanacheActionState",
                  "selection_power_action_owner");
             const int amount=payload(a).at("amount");
             if(type(a)=="SelectionAfterImageActionState")b.addToBot(Actions::GainBlock(amount));
@@ -846,26 +856,57 @@ Imported importSelectionSnapshot(const Json &s) {
         }
         if(type(a)=="HeadbuttMonsterTailState") {
             need(info.cardSelectTask==CardSelectTask::HEADBUTT_GRID,"headbutt_tail_owner");
-            const auto &v=payload(a);int target=reader.target(v.at("owner_index"));
+            const auto &v=payload(a);
+            const int external=v.at("owner_index");
+            const auto kind=v.at("kind").get<std::string>();
+            need(v==Json{{"owner_index",external},{"kind",kind}},"headbutt_tail_fields");
+            if(kind=="gremlin_horn") {
+                const bool bound=external==out.headbuttDefeatedTarget
+                    || (std::find(out.monsterMap.begin(),out.monsterMap.end(),external)!=out.monsterMap.end()
+                        && reader.target(external)==b.curCardQueueItem.target);
+                need(external>=0 && bound && b.monsters.monstersAlive>0
+                        && b.player.hasRelic<R::GREMLIN_HORN>(),"headbutt_gremlin_horn_owner");
+                const auto &defeated=s.at("cur_map_node_state").at("monster_data").at(external).at("creature");
+                need(defeated.at("current_health")==0 && defeated.at("is_dying")==true
+                        && defeated.at("half_dead")==false,"headbutt_gremlin_horn_target");
+                b.enqueueHeadbuttGremlinHorn();continue;
+            }
+            int target=reader.target(external);
             need(target>=0 && target==b.curCardQueueItem.target,"headbutt_tail_target");
-            auto &m=b.monsters.arr[target];const auto kind=v.at("kind").get<std::string>();
+            auto &m=b.monsters.arr[target];
             const bool plated=kind=="plated_armor_minus_one" && m.hasStatus<MS::PLATED_ARMOR>() && m.getStatus<MS::PLATED_ARMOR>()>0;
             const bool flight=kind=="flight_minus_one" && m.id==MonsterId::BYRD && m.getStatus<MS::FLIGHT>()>0;
             const bool malleable=kind=="malleable_block" && m.getStatus<MS::MALLEABLE>()>3;
             const bool reactive=kind=="malleable_then_reactive" && m.id==MonsterId::WRITHING_MASS &&
                 m.getStatus<MS::MALLEABLE>()>3 && m.hasStatus<MS::REACTIVE>();
             const auto &sourceMonster=s.at("cur_map_node_state").at("monster_data").at(v.at("owner_index").get<int>());
+            const auto &powers=sourceMonster.at("creature").at("powers");
+            const bool wake=kind=="lagavulin_wake" && m.id==MonsterId::LAGAVULIN && m.curHp>0 &&
+                sourceMonster.at("next_move")==4 && sourceMonster.at("intent_name")=="STUN" &&
+                sourceMonster.at("_private").at("Lagavulin.isOutTriggered")==true &&
+                sourceMonster.at("_private").at("Lagavulin.isOut")==false;
+            const bool curl=kind=="curl_up" && (m.id==MonsterId::GREEN_LOUSE || m.id==MonsterId::RED_LOUSE)
+                && m.curHp>0 && m.getStatus<MS::CURL_UP>()>0
+                && std::any_of(powers.begin(),powers.end(),[](const auto &p) {
+                    return p.at("power_id")=="Curl Up" && p.at("_private").at("CurlUpPower.triggered")==true;
+                });
             const bool guardian=kind=="guardian_defensive_mode" && m.id==MonsterId::THE_GUARDIAN &&
                 m.getStatus<MS::MODE_SHIFT>()<=0 && sourceMonster.at("_private").at("TheGuardian.closeUpTriggered")==true;
             const bool darkling=kind=="darkling_repeat_regrow" && m.id==MonsterId::DARKLING && m.halfDead &&
                 m.curHp<=0 && m.moveHistory[0]==MMID::DARKLING_REGROW && sourceMonster.at("next_move")==4 &&
                 sourceMonster.at("intent_name")=="UNKNOWN";
-            need(plated || guardian || flight || malleable || reactive || darkling,"headbutt_tail_kind_or_status");
+            need(plated || guardian || flight || malleable || reactive || darkling || curl || wake,"headbutt_tail_kind_or_status");
             if(darkling) {info.headbuttDarklingRepeat=true;continue;}
+            if(wake) {
+                m.setHasStatus<MS::ASLEEP>(false);
+                b.enqueueHeadbuttTail(target,BattleContext::HeadbuttTail::LAGAVULIN_WAKE);
+                continue;
+            }
             if(guardian)m.setHasStatus<MS::MODE_SHIFT>(true);
             b.enqueueHeadbuttTail(target,reactive?BattleContext::HeadbuttTail::MALLEABLE_REACTIVE:
                                   malleable?BattleContext::HeadbuttTail::MALLEABLE:flight?BattleContext::HeadbuttTail::FLIGHT:
-                                  plated?BattleContext::HeadbuttTail::PLATED:BattleContext::HeadbuttTail::GUARDIAN);
+                                  plated?BattleContext::HeadbuttTail::PLATED:curl?BattleContext::HeadbuttTail::CURL_UP:
+                                  BattleContext::HeadbuttTail::GUARDIAN);
             continue;
         }
         if(type(a)=="OrnithopterHealActionState") {

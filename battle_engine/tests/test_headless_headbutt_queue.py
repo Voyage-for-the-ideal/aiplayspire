@@ -90,6 +90,47 @@ class NativeHeadbuttQueueTest(unittest.TestCase):
         s['grid_card_select_screen_state']['action_queue'][-1]['state']['targetIndex']=2
         self.assertFalse(self.request(s,'fingerprint')['supported'])
 
+    def test_gremlin_horn_draws_the_chosen_card_after_headbutt_cleanup(self):
+        s=opened_headbutt_raw(normal_headbutt_raw())['combat']['snapshot']
+        p=s['player_state'];m=s['cur_map_node_state']['monster_data']
+        p['relics']=[{'relic_id':'Gremlin Horn','counter':-1}]
+        defeated=copy.deepcopy(m[0])
+        defeated['creature'].update(current_health=0,is_dead=False,is_dying=True,half_dead=False)
+        m.insert(0,defeated)
+        tail={'state_class':'savestate.actions.HeadbuttMonsterTailState',
+              'state':{'kind':'gremlin_horn','owner_index':0}}
+        s['grid_card_select_screen_state']['action_queue'].append(tail)
+        _headbutt_evidence(s)
+        fp=self.request(s,'fingerprint');self.assertTrue(fp['supported'],fp)
+        chosen=p['discard_pile'][0]['uuid']
+        done=self.run_action(s,{'type':'GRID_SELECT','card_index':0})
+        self.assertEqual(done['expected_after']['energy'],fp['projection']['energy']+1)
+        self.assertEqual(done['expected_card_uuids']['hand'][-1],chosen)
+        self.assertEqual(done['expected_card_uuids']['discard_pile'][-1],p['card_in_use']['uuid'])
+        tail['state']['owner_index']=1
+        with self.assertRaises(HeadlessContractError):_headbutt_evidence(s)
+        self.assertFalse(self.request(s,'fingerprint')['supported'])
+
+    def test_curl_up_is_a_bound_latch_until_after_the_choice(self):
+        raw=normal_headbutt_raw();s=raw['combat']['snapshot'];m=s['cur_map_node_state']['monster_data'][0]
+        latch={'power_id':'Curl Up','amount':7,'_private':{'CurlUpPower.triggered':False}}
+        m['creature'].update(id='FuzzyLouseDefensive',powers=[latch])
+        m.update(next_move=4,intent_name='DEBUFF',move_history=[3,4],move_base_damage=-1,
+                 move_adjusted_damage=-1,_private={'LouseDefensive.biteDamage':6})
+        first=self.run_action(s,{'type':'CARD','card_index':0,'monster_index':0})
+        paused=opened_headbutt_raw(raw)['combat']['snapshot']
+        paused_latch=paused['cur_map_node_state']['monster_data'][0]['creature']['powers'][0]['_private']
+        paused_latch['CurlUpPower.triggered']=True
+        q=paused['grid_card_select_screen_state']['action_queue']
+        q.append({'state_class':'savestate.actions.HeadbuttMonsterTailState','state':{'kind':'curl_up','owner_index':0}})
+        _headbutt_evidence(paused);_private_invariants(paused)
+        self.compare(first,paused)
+        done=self.run_action(paused,{'type':'GRID_SELECT','card_index':0})
+        self.assertEqual(done['expected_after']['monsters'][0]['block'],7)
+        paused_latch['CurlUpPower.triggered']=False
+        with self.assertRaises(HeadlessContractError):_private_invariants(paused)
+        self.assertFalse(self.request(paused,'fingerprint')['supported'])
+
     def test_rage_block_waits_for_choice_and_binds_power_amount(self):
         raw=normal_headbutt_raw();s=raw['combat']['snapshot'];p=s['player_state']
         p['creature']['powers'].append({'power_id':'Rage','amount':5})

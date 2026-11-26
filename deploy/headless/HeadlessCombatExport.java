@@ -261,6 +261,20 @@ public final class HeadlessCombatExport {
             throw new IllegalStateException("Unmapped Orange Pellets continuation");
         out.add(obj("state_class","savestate.actions.SelectionOrangePelletsActionState","state",obj()));
     }
+    private static void selectionPanache(List<Object> out,com.megacrit.cardcrawl.actions.AbstractGameAction action,
+                                          com.megacrit.cardcrawl.powers.PanachePower power) {
+        var p=AbstractDungeon.player;int amount=(int)read(power,"damage");
+        if(action.getClass()!=com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction.class
+                || action.source!=p || action.target!=null || action.isDone || amount<1 || power.amount!=5
+                || action.damageType!=com.megacrit.cardcrawl.cards.DamageInfo.DamageType.THORNS
+                || !read(action,"attackEffect").toString().equals("SLASH_DIAGONAL")
+                || !Boolean.TRUE.equals(read(action,"firstFrame")) || !Boolean.FALSE.equals(read(action,"utilizeBaseDamage"))
+                || !(read(action,"damage") instanceof int[] damage)
+                || damage.length!=AbstractDungeon.getMonsters().monsters.size()
+                || java.util.Arrays.stream(damage).anyMatch(value->value!=amount))
+            throw new IllegalStateException("Unmapped Panache continuation");
+        out.add(obj("state_class","savestate.actions.SelectionPanacheActionState","state",obj("amount",amount)));
+    }
     private static com.megacrit.cardcrawl.actions.utility.UseCardAction skillSelectionTail(List<Object> out,String source) {
         var p=AbstractDungeon.player;var actions=AbstractDungeon.actionManager.actions;var played=p.cardInUse;
         if(played==null || !source.equals(played.cardID))throw new IllegalStateException("Unmapped selection source "+source);
@@ -287,18 +301,8 @@ public final class HeadlessCombatExport {
                 out.add(obj("state_class","savestate.actions.SelectionAfterImageActionState","state",obj("amount",power.amount)));
                 continue;
             }
-            if (power instanceof com.megacrit.cardcrawl.powers.PanachePower && power.amount==5) {
-                var action=actions.get(i++);int amount=(int)read(power,"damage");
-                if(action.getClass()!=com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction.class
-                        || action.source!=p || action.target!=null || action.isDone || amount<1
-                        || action.damageType!=com.megacrit.cardcrawl.cards.DamageInfo.DamageType.THORNS
-                        || !read(action,"attackEffect").toString().equals("SLASH_DIAGONAL")
-                        || !Boolean.TRUE.equals(read(action,"firstFrame")) || !Boolean.FALSE.equals(read(action,"utilizeBaseDamage"))
-                        || !(read(action,"damage") instanceof int[] damage)
-                        || damage.length!=AbstractDungeon.getMonsters().monsters.size()
-                        || java.util.Arrays.stream(damage).anyMatch(value->value!=amount))
-                    throw new IllegalStateException("Unmapped Panache continuation");
-                out.add(obj("state_class","savestate.actions.SelectionPanacheActionState","state",obj("amount",amount)));
+            if (power instanceof com.megacrit.cardcrawl.powers.PanachePower panache && power.amount==5) {
+                selectionPanache(out,actions.get(i++),panache);
                 continue;
             }
             if (!power.ID.equals("Hex"))continue;
@@ -314,30 +318,33 @@ public final class HeadlessCombatExport {
                 throw new IllegalStateException("Unmapped Hex card template");
             out.add(obj("state_class","savestate.actions.SelectionHexActionState","state",obj("amount",power.amount)));
         }
-        if(ink!=null && ink.counter==0) {
-            var flash=actions.get(i++);
-            if(flash.getClass()!=com.megacrit.cardcrawl.actions.common.RelicAboveCreatureAction.class ||
-                    flash.target!=p || flash.source!=p || flash.isDone || read(flash,"relic")!=ink ||
-                    !Boolean.FALSE.equals(read(flash,"used")))throw new IllegalStateException("Unmapped Ink Bottle presentation");
-            selectionDraw(out,actions.get(i++),null,1,"ink_bottle");
-        }
-        if(pellets)orangePelletsContinuation(out,actions.get(i++),actions.get(i++));
-        if(letterHit) {
-            var flash=actions.get(i++);
-            if(flash.getClass()!=com.megacrit.cardcrawl.actions.common.RelicAboveCreatureAction.class ||
-                    flash.target!=p || flash.source!=p || flash.isDone || read(flash,"relic")!=letter ||
-                    !Boolean.FALSE.equals(read(flash,"used")))throw new IllegalStateException("Unmapped Letter Opener presentation");
-            var hit=actions.get(i++);
-            if(hit.getClass()!=com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction.class ||
-                    hit.source!=null || hit.target!=null || hit.isDone ||
-                    hit.damageType!=com.megacrit.cardcrawl.cards.DamageInfo.DamageType.THORNS ||
-                    !read(hit,"attackEffect").toString().equals("SLASH_HEAVY") ||
-                    !Boolean.TRUE.equals(read(hit,"firstFrame")) || !Boolean.FALSE.equals(read(hit,"utilizeBaseDamage")) ||
-                    !(read(hit,"damage") instanceof int[] damage) ||
-                    damage.length!=AbstractDungeon.getMonsters().monsters.size() ||
-                    java.util.Arrays.stream(damage).anyMatch(n->n!=5))
-                throw new IllegalStateException("Unmapped Letter Opener hit");
-            out.add(obj("state_class","savestate.actions.SelectionLetterOpenerActionState","state",obj("amount",5)));
+        for(var relic:p.relics) {
+            if(relic==ink && ink.counter==0) {
+                var flash=actions.get(i++);
+                if(flash.getClass()!=com.megacrit.cardcrawl.actions.common.RelicAboveCreatureAction.class ||
+                        flash.target!=p || flash.source!=p || flash.isDone || read(flash,"relic")!=ink ||
+                        !Boolean.FALSE.equals(read(flash,"used")))throw new IllegalStateException("Unmapped Ink Bottle presentation");
+                selectionDraw(out,actions.get(i++),null,1,"ink_bottle");
+            }
+            if(pellets && relic.relicId.equals("OrangePellets"))
+                orangePelletsContinuation(out,actions.get(i++),actions.get(i++));
+            if(relic==letter && letterHit) {
+                var flash=actions.get(i++);
+                if(flash.getClass()!=com.megacrit.cardcrawl.actions.common.RelicAboveCreatureAction.class ||
+                        flash.target!=p || flash.source!=p || flash.isDone || read(flash,"relic")!=letter ||
+                        !Boolean.FALSE.equals(read(flash,"used")))throw new IllegalStateException("Unmapped Letter Opener presentation");
+                var hit=actions.get(i++);
+                if(hit.getClass()!=com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction.class ||
+                        hit.source!=null || hit.target!=null || hit.isDone ||
+                        hit.damageType!=com.megacrit.cardcrawl.cards.DamageInfo.DamageType.THORNS ||
+                        !read(hit,"attackEffect").toString().equals("SLASH_HEAVY") ||
+                        !Boolean.TRUE.equals(read(hit,"firstFrame")) || !Boolean.FALSE.equals(read(hit,"utilizeBaseDamage")) ||
+                        !(read(hit,"damage") instanceof int[] damage) ||
+                        damage.length!=AbstractDungeon.getMonsters().monsters.size() ||
+                        java.util.Arrays.stream(damage).anyMatch(n->n!=5))
+                    throw new IllegalStateException("Unmapped Letter Opener hit");
+                out.add(obj("state_class","savestate.actions.SelectionLetterOpenerActionState","state",obj("amount",5)));
+            }
         }
         if(!(actions.get(i) instanceof com.megacrit.cardcrawl.actions.utility.UseCardAction))
             throw new IllegalStateException("Selection cleanup is not a UseCardAction");
@@ -444,7 +451,7 @@ public final class HeadlessCombatExport {
     }
     public static List<Object> headbuttContinuation(Iterable<com.megacrit.cardcrawl.actions.AbstractGameAction> actions) {
         List<Object> queue=new ArrayList<>();var rows=actions.iterator();int sourceTarget=-1;
-        boolean bootPresentation=false;
+        boolean bootPresentation=false,panachePending=false;
         var removed=new java.util.HashSet<String>();
         while(rows.hasNext()) {
             var action=rows.next();
@@ -459,6 +466,12 @@ public final class HeadlessCombatExport {
             }
             if(sourceTarget<0) {
                 var monsters=AbstractDungeon.getMonsters().monsters;
+                if(action.getClass()==com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction.class
+                        && !panachePending && p.getPower("Panache") instanceof com.megacrit.cardcrawl.powers.PanachePower panache) {
+                    selectionPanache(queue,action,panache);
+                    panachePending=true;
+                    continue;
+                }
                 if(action.getClass()==com.megacrit.cardcrawl.actions.common.DamageAction.class) {
                     var owner=monsters.isEmpty()?null:monsters.get(0);var power=owner==null?null:owner.getPower("Sharp Hide");
                     var info=(com.megacrit.cardcrawl.cards.DamageInfo)read(action,"info");
@@ -543,6 +556,60 @@ public final class HeadlessCombatExport {
                 continue;
             }
             var m=AbstractDungeon.getMonsters().monsters.get(sourceTarget);
+            if(action.getClass()==com.megacrit.cardcrawl.actions.common.ChangeStateAction.class
+                    && m instanceof com.megacrit.cardcrawl.monsters.exordium.Lagavulin
+                    && m.currentHealth>0 && m.nextMove==4 && m.intent==com.megacrit.cardcrawl.monsters.AbstractMonster.Intent.STUN
+                    && Boolean.TRUE.equals(read(m,"isOutTriggered")) && Boolean.FALSE.equals(read(m,"isOut"))
+                    && read(action,"m")==m && "OPEN".equals(read(action,"stateName"))
+                    && !action.isDone && Boolean.FALSE.equals(read(action,"called")) && !rows.hasNext()) {
+                queue.add(obj("state_class","savestate.actions.HeadbuttMonsterTailState","state",
+                        obj("owner_index",sourceTarget,"kind","lagavulin_wake")));
+                continue;
+            }
+            if(action.getClass()==com.megacrit.cardcrawl.actions.utility.SFXAction.class
+                    && m instanceof com.megacrit.cardcrawl.monsters.city.SphericGuardian && m.currentHealth==0
+                    && m.isDying && !m.halfDead && !action.isDone && action.target==null && action.source==null
+                    && Boolean.FALSE.equals(read(action,"adjust")) && Float.valueOf(0).equals(read(action,"pitchVar"))
+                    && java.util.Set.of("SPHERE_DETECT_VO_1","SPHERE_DETECT_VO_2").contains(read(action,"key"))) {
+                // The sound choice was already made by die(); playing it has no gameplay callback.
+                continue;
+            }
+            var horn=p.getRelic("Gremlin Horn");
+            if(horn!=null && m.currentHealth==0 && m.isDying && !m.halfDead
+                    && !AbstractDungeon.getMonsters().areMonstersBasicallyDead()
+                    && action.getClass()==com.megacrit.cardcrawl.actions.common.RelicAboveCreatureAction.class
+                    && action.source==m && action.target==m && !action.isDone
+                    && read(action,"relic")==horn && Boolean.FALSE.equals(read(action,"used")) && rows.hasNext()) {
+                var energy=rows.next();
+                if(energy.getClass()!=com.megacrit.cardcrawl.actions.common.GainEnergyAction.class
+                        || energy.source!=p || energy.target!=p || energy.isDone
+                        || !Integer.valueOf(1).equals(read(energy,"energyGain")) || !rows.hasNext())
+                    throw new IllegalStateException("Invalid Headbutt Gremlin Horn energy");
+                selectionDraw(new ArrayList<>(),rows.next(),p,1,"gremlin_horn");
+                if(rows.hasNext())throw new IllegalStateException("Unexpected action after Headbutt Gremlin Horn");
+                queue.add(obj("state_class","savestate.actions.HeadbuttMonsterTailState","state",
+                        obj("owner_index",sourceTarget,"kind","gremlin_horn")));
+                continue;
+            }
+            if(action.getClass()==com.megacrit.cardcrawl.actions.common.ChangeStateAction.class
+                    && (m.id.equals("FuzzyLouseDefensive") || m.id.equals("FuzzyLouseNormal"))
+                    && m.getPower("Curl Up") instanceof com.megacrit.cardcrawl.powers.CurlUpPower curl
+                    && m.currentHealth>0 && curl.amount>0 && Boolean.TRUE.equals(read(curl,"triggered"))
+                    && read(action,"m")==m && "CLOSED".equals(read(action,"stateName"))
+                    && !action.isDone && Boolean.FALSE.equals(read(action,"called")) && rows.hasNext()) {
+                var block=rows.next();
+                if(block.getClass()!=com.megacrit.cardcrawl.actions.common.GainBlockAction.class
+                        || block.target!=m || block.source!=m || block.isDone || block.amount!=curl.amount || !rows.hasNext())
+                    throw new IllegalStateException("Invalid Headbutt Curl Up block");
+                var remove=rows.next();
+                if(remove.getClass()!=com.megacrit.cardcrawl.actions.common.RemoveSpecificPowerAction.class
+                        || remove.target!=m || remove.source!=m || remove.isDone
+                        || !"Curl Up".equals(read(remove,"powerToRemove")) || read(remove,"powerInstance")!=null || rows.hasNext())
+                    throw new IllegalStateException("Invalid Headbutt Curl Up removal");
+                queue.add(obj("state_class","savestate.actions.HeadbuttMonsterTailState","state",
+                        obj("owner_index",sourceTarget,"kind","curl_up")));
+                continue;
+            }
             if(action.getClass()==com.megacrit.cardcrawl.actions.common.SetMoveAction.class
                     && m instanceof com.megacrit.cardcrawl.monsters.beyond.Darkling && m.currentHealth<=0 && m.halfDead
                     && m.nextMove==4 && m.intent==com.megacrit.cardcrawl.monsters.AbstractMonster.Intent.UNKNOWN
@@ -554,19 +621,28 @@ public final class HeadlessCombatExport {
                         obj("owner_index",sourceTarget,"kind","darkling_repeat_regrow")));
                 continue;
             }
-            if(action.getClass()==com.megacrit.cardcrawl.actions.utility.TextAboveCreatureAction.class
-                    && m instanceof com.megacrit.cardcrawl.monsters.exordium.SlimeBoss
-                    && action.source==m && action.target==m && !action.isDone && Boolean.FALSE.equals(read(action,"used"))
-                    && m.currentHealth>0 && 2*m.currentHealth<=m.maxHealth
+            boolean splitting=(m instanceof com.megacrit.cardcrawl.monsters.exordium.SlimeBoss
+                    || m instanceof com.megacrit.cardcrawl.monsters.exordium.SpikeSlime_L
+                    || m instanceof com.megacrit.cardcrawl.monsters.exordium.AcidSlime_L)
+                    && m.currentHealth>0 && 2*m.currentHealth<=m.maxHealth;
+            boolean awakening=m instanceof com.megacrit.cardcrawl.monsters.beyond.AwakenedOne
+                    && m.currentHealth<=0 && m.halfDead;
+            // Java has already set this intent synchronously. The queued pair
+            // displays a message and repeats the same move without rolling RNG.
+            if((splitting && action.getClass()==com.megacrit.cardcrawl.actions.utility.TextAboveCreatureAction.class
                     && com.megacrit.cardcrawl.core.AbstractCreature.TEXT[4].equals(read(action,"msg"))
+                    || awakening && action.getClass()==com.megacrit.cardcrawl.actions.animations.ShoutAction.class
+                    && ((String[])read(m,"DIALOG"))[0].equals(read(action,"msg")))
+                    && action.source==m && action.target==m && !action.isDone && Boolean.FALSE.equals(read(action,"used"))
                     && m.nextMove==3 && m.intent==com.megacrit.cardcrawl.monsters.AbstractMonster.Intent.UNKNOWN && rows.hasNext()) {
                 var move=rows.next();
                 if(move.getClass()==com.megacrit.cardcrawl.actions.common.SetMoveAction.class && !move.isDone
                         && read(move,"monster")==m && Byte.valueOf((byte)3).equals(read(move,"theNextMove"))
-                        && read(m,"SPLIT_NAME").equals(read(move,"theNextName")) && read(move,"theNextIntent")==m.intent
+                        && java.util.Objects.equals(splitting?read(m,"SPLIT_NAME"):null,read(move,"theNextName"))
+                        && read(move,"theNextIntent")==m.intent
                         && Integer.valueOf(-1).equals(read(move,"theNextDamage")) && Integer.valueOf(0).equals(read(move,"theMultiplier"))
                         && Boolean.FALSE.equals(read(move,"isMultiplier")) && !rows.hasNext())continue;
-                throw new IllegalStateException("Unmapped Headbutt Slime Boss Split continuation");
+                throw new IllegalStateException("Unmapped Headbutt monster move presentation");
             }
             String tail=null;
             if(action.getClass()==com.megacrit.cardcrawl.actions.common.ReducePowerAction.class

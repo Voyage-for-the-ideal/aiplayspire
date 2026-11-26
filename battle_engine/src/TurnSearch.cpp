@@ -192,7 +192,7 @@ Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
     out.push_back(Json::array({b.seed,b.floorNum,int(b.encounter),b.ascension,int(b.outcome),b.turn,
         b.isBattleOver,b.endTurnQueued,b.turnHasEnded,b.skipMonsterTurn,6,b.potionCount,b.potionCapacity,b.powersPlayedThisCombat,b.mantraGained,int(b.lastCardType),misc.to_ullong()}));
     out.push_back(Json::array({b.masterDeckKnown,b.cardRngKnown,b.cardRng.counter,b.cardRng.seed0,b.cardRng.seed1}));
-    out.push_back(cardKey(b.nightmareCard));
+    out.push_back(cardKey(b.headlessRngKnown && !p.hasStatus<PS::NIGHTMARE>() ? CardInstance{} : b.nightmareCard));
     Json master=Json::array();for(const auto &card:b.masterDeck)master.push_back(cardKey(card));out.push_back(master);
     out.push_back(Json::array({int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
         p.block,p.artifact,p.dexterity,p.focus,p.strength,p.justAppliedBits,p.statusBits0,p.statusBits1,

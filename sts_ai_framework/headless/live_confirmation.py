@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -14,7 +13,7 @@ from battle_engine.worker import Worker
 from . import agent as agent
 from .agent import HeadlessCollector, ROLES, check_permits, require, save_json, resource_sample, verify_driver
 from .batch import lane_lock, idle_resources
-from .collection import EpisodeWriter, validate_episode
+from .collection import iter_episode_records, EpisodeWriter, validate_episode
 from .combat import (HeadlessCombatBridge, is_native_combat_selection, is_headbutt_selection,
                               validate_rng, verify_combat_effect)
 from .interaction import IroncladInteractionBridge, verify_effect
@@ -29,8 +28,7 @@ TARGETS = (('IRONCLAD-03','IRONCLAD',5050109,'headbutt'),
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def rows(path):
-    with gzip.open(path,'rt',encoding='utf-8') as stream:
-        return [json.loads(line)['record'] for line in stream]
+    return list(iter_episode_records(path))
 
 
 def streams(raw):

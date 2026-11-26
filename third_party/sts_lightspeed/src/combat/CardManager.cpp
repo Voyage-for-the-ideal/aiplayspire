@@ -456,6 +456,10 @@ void CardManager::draw(BattleContext &bc, int amount) {
         // do we need to check this?
         if (cardsInHand < 10) {
             moveToHand(c);
+            // DrawCardAction uses the one-card Java draw() overload. After
+            // onCardDraw sets the new skill's turn cost, onDrawOrDiscard also
+            // reprices retained skills whose turn cost was reset.
+            bc.refreshHeadlessCorruptionHand(cardsInHand);
             if(c.id==CardId::DEUS_EX_MACHINA) {
                 if (bc.headlessRngKnown) {
                     bc.addToTop(Actions::MakeTempCardInHand(CardId::MIRACLE,false,c.upgraded?3:2));

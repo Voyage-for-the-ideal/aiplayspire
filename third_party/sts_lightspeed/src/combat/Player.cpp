@@ -468,6 +468,11 @@ void Player::attacked(BattleContext &bc, int enemyIdx, int calculatedDamage) {
         damage = 1;
     }
 
+    // Static Discharge is onAttacked, before Tungsten Rod's onLoseHpLast.
+    if (bc.headlessRngKnown && damage>0)
+        for (int i=0;i<getStatus<PS::STATIC_DISCHARGE>();++i)
+            bc.addToTop(Actions::ChannelOrb(Orb::LIGHTNING));
+
     if (damage > 0 && hasRelic<RelicId::TUNGSTEN_ROD>()) {
         damage -= 1;
     }
@@ -484,7 +489,7 @@ void Player::attacked(BattleContext &bc, int enemyIdx, int calculatedDamage) {
         }
 
         // Static Discharge only triggers on unblocked attack damage
-        if (hasStatus<PS::STATIC_DISCHARGE>()) {
+        if (!bc.headlessRngKnown && hasStatus<PS::STATIC_DISCHARGE>()) {
             bc.addToTop( Actions::ChannelOrb(Orb::LIGHTNING, getStatus<PS::STATIC_DISCHARGE>()) );
         }
 
@@ -1022,13 +1027,16 @@ void Player::applyStartOfTurnPowers(BattleContext &bc) {
 
 void Player::applyStartOfTurnPostDrawRelics(BattleContext &bc) {
     // ****** Player Relics AtTurnStartPostDraw ******
+    const bool tongsFirst=bc.headlessRngKnown && bc.miscBits.test(BattleContext::TONGS_BEFORE_POCKETWATCH);
+    if (tongsFirst && hasRelic<R::WARPED_TONGS>())
+        bc.addToBot(Actions::UpgradeRandomCardAction());
     if (hasRelic<R::POCKETWATCH>()) {
         if (cardsPlayedThisTurn <= 3) {
             bc.addToBot(Actions::DrawCards(3));
         }
     }
 
-    if (hasRelic<R::WARPED_TONGS>()) {
+    if (!tongsFirst && hasRelic<R::WARPED_TONGS>()) {
         bc.addToBot(Actions::UpgradeRandomCardAction());
     }
 }

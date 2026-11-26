@@ -442,6 +442,8 @@ void Monster::addBlock(int amount) {
 }
 
 void Monster::die(BattleContext &bc) {
+    // Darkling.damage invokes the relics before clearing its powers.
+    const int poisonAtDeath=getStatus<MS::POISON>();
     if (bc.headlessRngKnown) block = 0;  // AbstractMonster.damage clears remaining block on death, even HP_LOSS.
     if(bc.headlessRngKnown && id==MonsterId::MUGGER)bc.aiRng.random(2); // Original playDeathSfx() uses this gameplay stream.
     --bc.monsters.monstersAlive;
@@ -501,15 +503,20 @@ void Monster::die(BattleContext &bc) {
     }
 
     if (bc.player.hasRelic<RelicId::GREMLIN_HORN>()) {
-        bc.addToBot( Actions::GainEnergy(1) );
-        bc.addToBot( Actions::DrawCards(1) );
+        if(bc.headlessRngKnown && !halfDead && bc.monsters.monstersAlive>0
+                && bc.curCardQueueItem.card.id==CardId::HEADBUTT && bc.curCardQueueItem.target==idx)
+            bc.enqueueHeadbuttGremlinHorn();
+        else {
+            bc.addToBot( Actions::GainEnergy(1) );
+            bc.addToBot( Actions::DrawCards(1) );
+        }
     }
 
-    if (bc.player.hasRelic<RelicId::THE_SPECIMEN>() && hasStatus<MS::POISON>()) {
+    const int specimenPoison=bc.headlessRngKnown?poisonAtDeath:getStatus<MS::POISON>();
+    if (bc.player.hasRelic<RelicId::THE_SPECIMEN>() && specimenPoison>0) {
         // TheSpecimen.onMonsterDeath queues ApplyPowerToRandomEnemyAction.
         // Pick at execution (not death) and consume cardRandom even for one survivor.
-        const int amount=getStatus<MS::POISON>();
-        bc.addToBot({[amount](BattleContext &b) {
+        bc.addToBot({[amount=specimenPoison](BattleContext &b) {
             const auto target=b.monsters.getRandomMonsterIdx(b.cardRandomRng,true);
             if(target>=0)b.addToTop(Actions::DebuffEnemy<MS::POISON>(target,amount,false));
         }});
@@ -554,8 +561,12 @@ void Monster::attackedUnblockedHelper(BattleContext &bc, int damage) { // todo, 
         }
 
     } else if (hasStatus<MS::CURL_UP>()) {
-        bc.addToBot(Actions::MonsterGainBlock(this->idx, getStatus<MS::CURL_UP>()) );
-        setHasStatus<MS::CURL_UP>(false);
+        if(bc.headlessRngKnown && bc.curCardQueueItem.card.id==CardId::HEADBUTT && damage>0 && damage<curHp)
+            bc.enqueueHeadbuttTail(idx,BattleContext::HeadbuttTail::CURL_UP);
+        else {
+            bc.addToBot(Actions::MonsterGainBlock(this->idx, getStatus<MS::CURL_UP>()) );
+            setHasStatus<MS::CURL_UP>(false);
+        }
 
     } else if (hasStatus<MS::FLIGHT>() && damage > 0) {
         auto flight = getStatus<MS::FLIGHT>();
@@ -612,7 +623,9 @@ void Monster::attackedUnblockedHelper(BattleContext &bc, int damage) { // todo, 
         // updating the history. This is not a RollMove and consumes no RNG.
         if (bc.headlessRngKnown) setMove(MMID::LAGAVULIN_SLEEP);
         setHasStatus<MS::ASLEEP>(false);
-        decrementStatus<MS::METALLICIZE>(8);
+        if (bc.headlessRngKnown && bc.curCardQueueItem.card.id==CardId::HEADBUTT && damage<curHp)
+            bc.enqueueHeadbuttTail(idx,BattleContext::HeadbuttTail::LAGAVULIN_WAKE);
+        else decrementStatus<MS::METALLICIZE>(8);
 
     } else if (hasStatus<MS::SHIFTING>()) {
         addDebuff<MS::STRENGTH>(-damage);

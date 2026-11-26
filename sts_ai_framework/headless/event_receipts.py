@@ -212,6 +212,12 @@ def _dead_search(left,right,a,b,streams):
             if (len(right.potions)!=len(left.potions)+2 or right.potions[:-2]!=left.potions
                     or not all(p.id=='Potion Slot' and p.is_empty for p in right.potions[-2:])):return False
             potions=right.potions
+        if right.relics[-1].id in {'Strawberry','Pear','Mango'}:
+            gain={'Strawberry':7,'Pear':10,'Mango':14}[right.relics[-1].id]
+            heal=0 if 'Mark of the Bloom' in ids else gain
+            if 'Magic Flower' in ids:heal=heal*3//2
+            player=player.model_copy(update={'max_hp':player.max_hp+gain,
+                'current_hp':min(player.max_hp+gain,player.current_hp+heal)})
     else:
         if right.relics!=left.relics:return False
         if reward=='GOLD' and 'Ectoplasm' not in ids:
@@ -226,8 +232,11 @@ def _dead_search(left,right,a,b,streams):
 def _bandits(before,after,a,b):
     left,right=before.state,after.state
     toolbox=b['phase']=='CARD_PICK' and b['interaction'].get('card_reward',{}).get('source_action')=='ChooseOneColorless'
+    chip=(b['phase']=='CARD_SELECT' and after.native_combat_handoff
+          and b['interaction']['selection']['purpose']=='gamble'
+          and any(r.id=='Gambling Chip' for r in left.relics))
     if (a['room']!=b['room'] or a['room']!='EventRoom' or a['roomPhase']!='EVENT'
-            or (b['phase']!='PLAYER_TURN' and not toolbox) or b['roomPhase']!='COMBAT' or left.keys!=right.keys
+            or (b['phase']!='PLAYER_TURN' and not (toolbox or chip)) or b['roomPhase']!='COMBAT' or left.keys!=right.keys
             or a['seed']!=b['seed'] or a['map']!=b['map'] or a['history']!=b['history']
             or b['interaction']['flow']['event_class']!='MaskedBandits' or left.deck!=right.deck
             or [r.id for r in left.relics]!=[r.id for r in right.relics]
@@ -254,9 +263,10 @@ def _bandits(before,after,a,b):
             ('BanditBear',(40 if asc else 38)+hp.bounded(5),'STRONG_DEBUFF')]
     ids={r.id for r in left.relics}
     damage=3 if not toolbox and 'Mercury Hourglass' in ids else 0
+    lament=any(r.id=='NeowsBlessing' and r.counter>0 for r in left.relics)
     if ([(m.id,m.max_hp,m.intent) for m in right.monsters]!=[
             (i,h,_opening_intent(intent,ids,toolbox)) for i,h,intent in roster]
-            or any(m.current_hp!=m.max_hp-damage for m in right.monsters)):return False
+            or any(m.current_hp!=(1 if lament else m.max_hp)-damage for m in right.monsters)):return False
     healed=2 if 'Blood Vial' in ids and 'Mark of the Bloom' not in ids else 0
     # The ordinary EventRoom isn't marked elite and contains no bosses.
     energy=3+len(ids & {'Ectoplasm','Cursed Key','Coffee Dripper','Fusion Hammer','Sozu','Runic Dome',
@@ -294,7 +304,9 @@ def _dead_adventurer_fight(before,after,a,b):
     left,right=before.state,after.state
     toolbox=b['phase']=='CARD_PICK' and b['interaction'].get('card_reward',{}).get('source_action')=='ChooseOneColorless'
     if (not _room_context(a,b,'DeadAdventurer') or a['phase']!='EVENT'
-            or a['roomPhase']!='EVENT' or (b['phase']!='PLAYER_TURN' and not toolbox) or b['roomPhase']!='COMBAT'
+            or a['roomPhase']!='EVENT'
+            or (b['phase']!='PLAYER_TURN' and not toolbox and
+                not (b['phase']=='CARD_SELECT' and after.native_combat_handoff)) or b['roomPhase']!='COMBAT'
             or left.deck!=right.deck or [r.id for r in left.relics]!=[r.id for r in right.relics]
             or [p.id for p in left.potions]!=[p.id for p in right.potions]
             or (left.player.max_hp,left.player.gold)!=(right.player.max_hp,right.player.gold)):
@@ -315,11 +327,12 @@ def _dead_adventurer_fight(before,after,a,b):
     for _ in roster:hp.rewind_word();hp.counter-=1
     ids={r.id for r in left.relics}
     damage=3 if not toolbox and 'Mercury Hourglass' in ids else 0
+    lament=any(r.id=='NeowsBlessing' and r.counter>0 for r in left.relics)
     enemies=[]
     for monster,intent,normal,high in roster:
         minimum,span=high if a['ascension']>=8 else normal
         maximum=minimum+hp.bounded(span)
-        current=maximum*3//4 if 'PreservedInsect' in ids else maximum
+        current=1 if lament else maximum*3//4 if 'PreservedInsect' in ids else maximum
         enemies.append((monster,current-damage,maximum,_opening_intent(intent,ids,toolbox)))
     if hp.state()!=streams['monster_hp'] or [(m.id,m.current_hp,m.max_hp,m.intent) for m in right.monsters]!=enemies:
         return False
@@ -351,6 +364,10 @@ def _dead_adventurer_fight(before,after,a,b):
     energy=3+len(ids & {'Ectoplasm','Cursed Key','Coffee Dripper','Fusion Hammer','Sozu','Runic Dome',
                         'Velvet Choker',"Philosopher's Stone",'Busted Crown','Mark of Pain'})+int('Lantern' in ids)
     energy+=_opening_energy_bonus(left,toolbox)+int('SlaversCollar' in ids)
+    if 'Nuclear Battery' in ids and not toolbox:
+        orbs=b['combat']['snapshot']['player_state']['orbs']
+        if not orbs or orbs[0]!={'lookup_key':'Plasma','evoke_amount':2,'passive_amount':1}:return False
+        energy+=1
     heal=2 if 'Blood Vial' in ids and 'Mark of the Bloom' not in ids else 0
     return (right.relics==_opening_relic_counters(left)
             and right.player==left.player.model_copy(update={
@@ -362,6 +379,17 @@ _OPENING_INNATE={'Backstab','BootSequence','Dramatic Entrance','Mind Blast','Wri
 _OPENING_UPGRADED={'Brutality','Infinite Blades','After Image','Chill','Hello World','Storm',
                    'Machine Learning','BattleHymn','Alpha','Establishment'}
 _PREDRAW_CARDS={'PureWater':('Miracle',), 'HolyWater':('Miracle',)*3, 'Ninja Scroll':('Shiv',)*3}
+# Standard, fully unlocked Watcher src pool; a legacy Toolbox frame does not
+# have a native combat snapshot from which to read the pool.
+_WATCHER_OPENING_POWERS=('Nirvana','Study','Adaptation','Fasting2','LikeWater','BattleHymn',
+                         'MasterReality','Establishment','DevaForm')
+# A reward picker also omits the native pool. These are the standard Watcher
+# src pools in Java iteration order, excluding cards tagged HEALING.
+_WATCHER_COMBAT_SRC=(
+    'EmptyFist|Evaluate|CrushJoints|PathToVictory|FollowUp|CutThroughFate|SashWhip|EmptyBody|ClearTheMind|Crescendo|ThirdEye|Protect|FlurryOfBlows|JustLucky|Halt|FlyingSleeves|BowlingBash|Consecrate|'
+    'Pray|SignatureMove|Weave|EmptyMind|Nirvana|Tantrum|Conclude|Worship|Swivel|Perseverance|Meditate|Study|WaveOfTheHand|SandsOfTime|FearNoEvil|ReachHeaven|DeceiveReality|Adaptation|InnerPeace|Collect|WreathOfFlame|Wallop|CarveReality|Fasting2|LikeWater|WindmillStrike|Indignation|BattleHymn|TalkToTheHand|Sanctity|Vengeance|'
+    'WheelKick|Judgement|ConjureBlade|MasterReality|Brilliance|Ragnarok|Scrawl|Vault|Omniscience|Establishment|DevaForm|DeusExMachina'
+).split('|')
 _OPENING_RELIC_COUNTERS={'Letter Opener':0,'Velvet Choker':0,'Pocketwatch':0,'HornCleat':1,'CaptainsWheel':1,'StoneCalendar':1,
                          'Ornamental Fan':0,'Kunai':0,'Shuriken':0}
 _OPENING_RELIC_PERIODS={'Happy Flower':3,'Inserter':2,'Incense Burner':6}
@@ -377,6 +405,8 @@ def _opening_relic_counters(state):
             relic=relic.model_copy(update={'counter':0 if value==_OPENING_RELIC_PERIODS[relic.id] else value})
         elif relic.id=='Ancient Tea Set' and relic.counter==-2:
             relic=relic.model_copy(update={'counter':-1})
+        elif relic.id=='NeowsBlessing' and relic.counter>0:
+            relic=relic.model_copy(update={'counter':relic.counter-1 if relic.counter>1 else -2})
         rows.append(relic)
     return rows
 
@@ -386,8 +416,8 @@ def _opening_energy_bonus(state,paused):
                1 if r.id=='Happy Flower' and r.counter==2 and not paused else 0 for r in state.relics)
 
 
-def _opening_enchiridion(raw,observed,occupied,stream=None):
-    powers=raw['combat']['snapshot']['_combat_card_pools']['powers']
+def _opening_enchiridion(raw,observed,occupied,stream=None,*,powers=None):
+    if powers is None:powers=raw['combat']['snapshot']['_combat_card_pools']['powers']
     if (not powers or len(set(powers))!=len(powers) or observed.id not in powers or observed.type!='POWER'
             or observed.uuid in occupied or not observed.uuid or observed.upgrades!=0
             or observed.is_bottled or observed.cost_for_turn!=0 or observed.misc!=0):return False
@@ -395,9 +425,18 @@ def _opening_enchiridion(raw,observed,occupied,stream=None):
 
 
 def _event_opening_cards(left,right,raw,deck,expected,paused):
-    if paused and not _toolbox_offers(left,raw,expected):return False
     ids={r.id for r in left.relics}
-    if not paused and (ids & {'Mark of Pain','Enchiridion'} or any(c.id=='DeusExMachina' for c in deck)):
+    prebattle=[]
+    if paused and 'Enchiridion' in ids:
+        if (left.character!='WATCHER' or not right.hand
+                or any(raw['runMode'].get(k) for k in ('is_daily','is_trial','is_endless'))):return False
+        rng=Stream(expected['card_random'])
+        if not _opening_enchiridion(raw,right.hand[0],{c.uuid for c in deck},rng,
+                                    powers=_WATCHER_OPENING_POWERS):return False
+        expected['card_random']=rng.state()
+        prebattle=[right.hand[0]]
+    if paused and not _toolbox_offers(left,raw,expected):return False
+    if not paused and (ids & {'Mark of Pain','Enchiridion'} or any(c.id in ('DeusExMachina','Endless Agony') for c in deck)):
         ordered=sorted(deck,key=_opening_card)
         occupied={c.uuid for c in left.deck}
         prebattle=[]
@@ -412,7 +451,7 @@ def _event_opening_cards(left,right,raw,deck,expected,paused):
                 and expected==_streams(raw))
     temporary=_warped_tongs_upgrade(left,right,deck,expected,paused)
     return (_opening_snecko_costs(left,right,expected,paused) and expected==_streams(raw)
-            and _opening_piles(left,right,deck,paused,temporary))
+            and _opening_piles(left,right,deck,paused,temporary,prebattle=prebattle))
 
 
 def _predraw_cards(relics, paused):
@@ -434,16 +473,17 @@ def _opening_draw(deck,relics):
                +2*('Ring of the Snake' in ids)+('Ring of the Serpent' in ids))
 
 
-def _opening_piles(left,right,deck,paused,temporary_upgrade=None):
+def _opening_piles(left,right,deck,paused,temporary_upgrade=None,*,prebattle=()):
     deck=sorted(deck,key=_opening_card)
     generated=_predraw_cards(left.relics,paused)
     count=0 if paused else min(10-len(generated),_opening_draw(deck,left.relics))
     distinct={c.uuid for c in deck}
     def facts(cards, actual=False):
         return [(c.uuid,c.id,c.upgrades-int(actual and c.uuid==temporary_upgrade),c.misc) for c in cards]
-    actual=right.hand[:len(generated)]
+    offset=len(prebattle)
+    actual=right.hand[offset:offset+len(generated)]
     expected_hand=deck[len(deck)-count:][::-1]
-    observed_hand=right.hand[len(generated):]
+    observed_hand=right.hand[offset+len(generated):]
     hand_matches=facts(observed_hand,True)==facts(expected_hand)
     if not hand_matches and not paused:
         ids={r.id for r in left.relics}
@@ -458,7 +498,7 @@ def _opening_piles(left,right,deck,paused,temporary_upgrade=None):
             and hand_matches
             and not right.exhaust_pile and not right.discard_pile
             and [c.id for c in actual]==generated
-            and len({c.uuid for c in actual})==len(actual)
+            and len({c.uuid for c in [*prebattle,*actual]})==len(prebattle)+len(actual)
             and all(c.uuid not in distinct and c.upgrades==int(c.uuid==temporary_upgrade)
                     and c.cost==c.cost_for_turn==0 for c in actual)
             and (temporary_upgrade is None or any(c.uuid==temporary_upgrade for c in right.hand)))
@@ -472,7 +512,8 @@ def _warped_tongs_upgrade(left,right,deck,expected,paused):
     count=min(10-len(generated),_opening_draw(ordered,left.relics))
     # Generated opening cards have fresh UUIDs; _opening_piles separately
     # proves their identity and freshness before this observed UUID is used.
-    hand=list(right.hand[:len(generated)])+ordered[len(ordered)-count:][::-1]
+    hand=[c.model_copy(update={'can_upgrade':True}) for c in right.hand[:len(generated)]]
+    hand+=ordered[len(ordered)-count:][::-1]
     eligible=[c for c in hand if c.can_upgrade and c.type!='STATUS']
     if not eligible:return None
     shuffle=Stream(expected['shuffle'])
@@ -593,7 +634,14 @@ def _opening_draw_batches(left, right, choice, queued, occupied, expected, ids, 
                     return False
                 occupied.add(got.uuid)
             if not want.uuid or want.uuid in randomized:
-                if (want.cost, want.cost_for_turn) != (got.cost, got.cost_for_turn):
+                cost=want.cost
+                turn_cost=want.cost_for_turn
+                if (i==upgrade and choice is not None and not want.uuid
+                        and want.id==choice['id'] and want.id in {'Mind Blast','Mayhem'}):
+                    # Their upgrades reduce the printed cost by one.
+                    cost-=1
+                    turn_cost=max(0,turn_cost-1)
+                if (cost,turn_cost)!=(got.cost,got.cost_for_turn):
                     return False
     return True
 
@@ -642,9 +690,14 @@ def toolbox_event_pick_receipt(before,after,index):
     if snapshot is None or snapshot['turn']!=1 or snapshot['_headless_rng']!=rb['rng']:return False
     plasma=0
     if 'Nuclear Battery' in ids:
-        if [o for o in snapshot['player_state']['orbs'] if o['lookup_key']=='Plasma']!=[
-                dict(lookup_key='Plasma',evoke_amount=2,passive_amount=1)]:return False
+        slots=[(i,o) for i,o in enumerate(snapshot['player_state']['orbs']) if o['lookup_key']=='Plasma']
+        if len(slots)!=1 or slots[0][1]!={'lookup_key':'Plasma','evoke_amount':2,'passive_amount':1}:return False
         plasma=1
+        if after.native_combat_handoff and any(
+                q.get('state_class')=='savestate.actions.SelectionPlasmaEnergyActionState'
+                and q.get('state')=={'orb_slot':slots[0][0],'amount':1}
+                for q in snapshot['hand_select_screen_state']['action_queue']):
+            plasma=0
     damage=3 if 'Mercury Hourglass' in ids else 0
     if ([(m.id,m.current_hp,m.max_hp,m.block) for m in right.monsters]!=[
             (m.id,m.current_hp-max(0,damage-m.block),m.max_hp,max(0,m.block-damage)) for m in left.monsters]
@@ -1069,6 +1122,21 @@ def _colosseum_slavers(before,after,a,b):
 
 
 def _colosseum_wave_deck(before,after,forecast,played):
+    if played=='RitualDagger':
+        if not isinstance(forecast,list) or len(before)!=len(after) or len(before)!=len(forecast):return False
+        presentation={'misc','baseDamage','baseBlock','damage','block'}
+        for old,new,card in zip(before,after,forecast,strict=True):
+            if old['id']!='RitualDagger':
+                if old!=new:return False
+                continue
+            misc=card.get('misc')
+            if new['misc']!=misc:return False
+            if old==new:continue
+            if (misc!=old['misc']+(5 if old['upgraded'] else 3)
+                    or new['baseDamage']!=misc or new['baseBlock']!=misc
+                    or any(new[k]!=v for k,v in old.items() if k not in presentation)):
+                return False
+        return True
     if played!='LessonLearned':return before==after
     if not isinstance(forecast,list) or len(forecast)!=len(before) or len(before)!=len(after):return False
     changed=0
@@ -1084,16 +1152,28 @@ def _colosseum_wave_deck(before,after,forecast,played):
     return changed==int(any(c['canUpgrade'] for c in before))
 
 
+def _victory_hp(rows,forecast,repair=0):
+    relics={r['id'] for r in rows}
+    hp=forecast['hp']
+    if 'Mark of the Bloom' in relics:return hp
+    # AbstractRoom triggers Meat on the Bone before player.onVictory().
+    heal=12*int('Meat on the Bone' in relics and 0<hp*2<=forecast['max_hp'])
+    heal+=12*('Black Blood' in relics)+6*('Burning Blood' in relics)+repair
+    if 'Magic Flower' in relics:heal=heal*3//2
+    return min(forecast['max_hp'],hp+heal)
+
+
 def colosseum_slavers_return(a,b,predicted,played=None):
     """The first wave wins the fight, not the room: vanilla reopens its dialog."""
     view=b.get('interaction',{}).get('event') or {}
     receipt=b['combat_receipt']
     forecast=predicted['expected_after']
-    relics={r['id'] for r in a['player']['relics']}
-    heal=12 if 'Black Blood' in relics else 6 if 'Burning Blood' in relics else 0
-    if 'Magic Flower' in relics:heal=heal*3//2
-    if 'Mark of the Bloom' in relics:heal=0
-    hp=min(forecast['max_hp'],forecast['hp']+heal)
+    relics=a['player']['relics']
+    repair=predicted.get('expected_self_repair',0)
+    if type(repair) is not int or repair<0:return False
+    hp=_victory_hp(relics,forecast,repair)
+    cleric=int(any(r['id']=='FaceOfCleric' for r in relics))
+    if not any(r['id']=='Mark of the Bloom' for r in relics):hp+=cleric
     if (not _room_context(a,b,'Colosseum') or a['roomPhase']!='COMBAT'
             or b['phase']!='EVENT' or b['roomPhase']!='EVENT'
             or (view.get('id'),view.get('class_name'),view.get('phase'))!=('Colosseum','Colosseum','POST_COMBAT')
@@ -1101,7 +1181,7 @@ def colosseum_slavers_return(a,b,predicted,played=None):
             or [x['creature']['id'] for x in a['combat']['snapshot']['cur_map_node_state']['monster_data']]!=['SlaverBlue','SlaverRed']
             or receipt['active_monsters']!=0 or receipt['player_dead'] or receipt['battle_over']
             or any(x['hp']!=0 for x in forecast['monsters'])
-            or b['player']['hp']!=hp or forecast['hp']<=0 or b['player']['maxHp']!=forecast['max_hp']
+            or b['player']['hp']!=hp or forecast['hp']<=0 or b['player']['maxHp']!=forecast['max_hp']+cleric
             or not _colosseum_wave_deck(a['player']['masterDeck'],b['player']['masterDeck'],predicted.get('expected_master_deck'),played)
             or b.get('rewards')):
         return False
@@ -1415,9 +1495,29 @@ def _golden_idol_take(left,right,a,b):
             and b['player']['relics']==a['player']['relics']+[{'id':'Golden Idol','counter':-1,'name':b['player']['relics'][-1]['name']}]
             and _streams(a)==_streams(b))
 
+def _mind_bloom_ward(before, after):
+    left, right = before.state, after.state
+    relics = list(left.relics)
+    ward = next((i for i, r in enumerate(relics) if r.id == 'Omamori' and r.counter > 0), None)
+    if ward is None:
+        return None  # With no charge, the normal receipt checks the added Doubt.
+    relics[ward] = relics[ward].model_copy(update={'counter': relics[ward].counter - 1})
+    a, b = json.loads(before.raw_json), json.loads(after.raw_json)
+    event = right.event
+    hp = left.player.current_hp if any(r.id == 'Mark of the Bloom' for r in relics) else left.player.max_hp
+    return (_room_context(a, b, 'MindBloom') and a['phase'] == b['phase'] == 'EVENT'
+            and a['roomPhase'] == b['roomPhase'] == 'EVENT' and event is not None
+            and (event.id, event.class_name, event.phase) == ('MindBloom', 'MindBloom', 'LEAVE')
+            and _controls(event) == [(0, True)] and left.potions == right.potions
+            and a['player']['masterDeck'] == b['player']['masterDeck'] and right.relics == relics
+            and right.player == left.player.model_copy(update={'current_hp': hp}))
+
+
 def _verify(before,after,button):
     left,right=before.state,after.state;e=left.event
     key=(e.id,e.class_name,e.phase,button)
+    if key == ('MindBloom', 'MindBloom', 'INTRO', 2) and left.floor % 50 > 40:
+        return _mind_bloom_ward(before, after)
     end=right.event.phase if right.event else None
     golden=key==('Golden Idol','GoldenIdolEvent','0',0)
     simple=key in _DIALOG
@@ -1426,7 +1526,7 @@ def _verify(before,after,button):
     dead_fight=key==('Dead Adventurer','DeadAdventurer','FAIL',0)
     altar=key==('Forgotten Altar','ForgottenAltar','0',2) and any(r.id=='Darkstone Periapt' for r in left.relics)
     coin=key==('Neow','NeowEvent','3',2) and any(r.id=='Old Coin' for r in right.relics) and not any(r.id=='Old Coin' for r in left.relics)
-    bandits=key==('Masked Bandits','MaskedBandits','INTRO',1) and any(r.id in ('Blood Vial','Toolbox') for r in left.relics)
+    bandits=key==('Masked Bandits','MaskedBandits','INTRO',1) and any(r.id in ('Blood Vial','Toolbox','Gambling Chip') for r in left.relics)
     bandits_pay=key==('Masked Bandits','MaskedBandits','INTRO',0)
     house=key==('Neow','NeowEvent','3',3) and any(r.id=='Tiny House' for r in right.relics)
     amp=key[:3]==('Vampires','Vampires','0') and (button==0 or button==1 and len(e.choices)==3)
@@ -1526,12 +1626,17 @@ def _verify(before,after,button):
         if len(option.outcomes)!=1:return False
         outcome=option.outcomes[0]
         effects=outcome.effects
-        if (outcome.probability!=1 or len(effects)!=2 or effects[0].type!='lose_max_hp' or effects[0].amount is None
-                or effects[0].amount<=0 or effects[1].type!='random_relic' or effects[1].pool!='RARE'):return False
-        maximum=max(1,left.player.max_hp-effects[0].amount)
+        if (outcome.probability!=1 or len(effects)!=2 or effects[1].type!='random_relic' or effects[1].pool!='RARE'):return False
+        drawback=effects[0]
+        maximum,gold=left.player.max_hp,left.player.gold
+        if drawback.type=='lose_max_hp' and type(drawback.amount) is int and drawback.amount>0:
+            maximum=max(1,maximum-drawback.amount)
+        elif drawback.type=='lose_all_gold':
+            gold=0
+        else:return False
         heal=5 if 'Bloody Idol' in ids and 'Ectoplasm' not in ids and 'Mark of the Bloom' not in ids else 0
         player=left.player.model_copy(update={'max_hp':maximum,'current_hp':min(maximum,left.player.current_hp+heal),
-                    'gold':left.player.gold+(0 if 'Ectoplasm' in ids else 300)})
+                    'gold':gold+(0 if 'Ectoplasm' in ids else 300)})
         return (end=='99' and _controls(right.event)==[(0,True)] and right.player==player and right.deck==left.deck
                 and right.potions==left.potions and len(right.relics)==len(left.relics)+1 and right.relics[:-1]==left.relics
                 and right.relics[-1].id=='Old Coin' and right.relics[-1].counter==-1)
@@ -1612,9 +1717,13 @@ def astrolabe_selection_receipt(a,b,index):
         retained=[_card_facts(c) for c in old if c['uuid'] not in removed]
         additions=new[len(retained):]
         added={c['uuid'] for c in additions}
+        def fresh_misc(card):
+            if card['id']=='Genetic Algorithm':
+                return card['misc']==card['baseBlock']==1
+            return card['misc']==0
         return ([_card_facts(c) for c in new[:len(retained)]]==retained and len(added)==3 and not added&seen
                 and [(c['id'],c['timesUpgraded']) for c in additions]==expected
-                and all(not c['bottled'] and c['upgraded']==bool(c['timesUpgraded']) and c['misc']==0 for c in additions))
+                and all(not c['bottled'] and c['upgraded']==bool(c['timesUpgraded']) and fresh_misc(c) for c in additions))
     except (KeyError,IndexError,TypeError,ValueError):return False
 
 

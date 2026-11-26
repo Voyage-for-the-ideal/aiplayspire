@@ -123,6 +123,15 @@ void CardInstance::updateCost(int amount) {
     }
 }
 
+void CardInstance::modifyCostForCombat(int amount) {
+    if (costForTurn > 0) {
+        cost = costForTurn = std::max(0, int(costForTurn) + amount);
+    } else if (cost >= 0) {
+        cost = std::max(0, int(cost) + amount);
+        costForTurn = 0;
+    }
+}
+
 void CardInstance::setCostForCombat(int newCost) {
     // todo should this set costForTurn to newCost? this isn't used exactly like this in game
     cost = static_cast<int8_t>(newCost);

@@ -869,6 +869,9 @@ Action Actions::InfernalBladeAction() {
     return {[=] (BattleContext &bc) {
         const auto cid = getTrulyRandomCardInCombat(bc.cardRandomRng, bc.player.cc, CardType::ATTACK);
         CardInstance c(cid);
+        // BloodForBlood.makeCopy() discounts the fresh copy before setting its turn cost.
+        if (bc.headlessRngKnown && cid == CardId::BLOOD_FOR_BLOOD)
+            c.updateCost(-bc.player.timesDamagedThisCombat);
         c.setCostForTurn(0);
         bc.addToTop( Actions::MakeTempCardInHand(c) );
     }};
@@ -1679,7 +1682,12 @@ Action Actions::WhirlwindAction(int baseDamage, int energy, bool useEnergy) {
 
         const auto effectAmount = energy + (bc.player.hasRelic<R::CHEMICAL_X>() ? 2 : 0);
         if (effectAmount > 0) {
-            Actions::AttackAllMonsterRecursive(damageMatrix, effectAmount).actFunc(bc);
+            if (bc.headlessRngKnown) {
+                // Java appends each damage action after onUseCard and cleanup.
+                // A just-triggered Thorn response then runs before the next hit;
+                // Malleable block and Reactive rolls go behind all current hits.
+                for (int i=0;i<effectAmount;++i)bc.addToBot(Actions::AttackAllEnemy(damageMatrix));
+            } else Actions::AttackAllMonsterRecursive(damageMatrix, effectAmount).actFunc(bc);
         }
     }};
 }

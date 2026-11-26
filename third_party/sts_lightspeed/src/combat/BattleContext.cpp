@@ -848,10 +848,15 @@ void BattleContext::playCardQueueItem(CardQueueItem playItem) {
     if (headlessRngKnown && item.purgeOnUse && item.autoplay && item.triggerOnUse && c.requiresTarget()
             && item.target>=0 && item.target<monsters.monsterCount && !monsters.arr[item.target].isTargetable()
             && isCardPlayAllowed()) {
-        ++player.cardsPlayedThisTurn;
-        if(c.getType()==CardType::ATTACK)++player.attacksPlayedThisTurn;
-        if(c.getType()==CardType::SKILL)++player.skillsPlayedThisTurn;
-        lastCardType=c.getType();
+        const auto &target=monsters.arr[item.target];
+        // The Java pre-play gate rejects a dying target before it counts
+        // the card. A half-dead target is not dying in Java.
+        if (target.isHalfDead() || !target.isDying()) {
+            ++player.cardsPlayedThisTurn;
+            if(c.getType()==CardType::ATTACK)++player.attacksPlayedThisTurn;
+            if(c.getType()==CardType::SKILL)++player.skillsPlayedThisTurn;
+            lastCardType=c.getType();
+        }
         return;
     }
 
@@ -1004,7 +1009,8 @@ void BattleContext::useAttackCard() {
             addToBot( Actions::AttackEnemy(t, calculateCardDamage(c, t, up ? 8 : 6)) );
             auto copy=headlessRngKnown?c:CardInstance(CardId::ANGER,up);
             copy.retain=false;copy.forcedExhaust=false;
-            if(headlessRngKnown)copy.costForTurn=copy.cost; // Stat-equivalent copy, then Soul.clearPowers.
+            // MakeTempCardInDiscardAction keeps the stat-equivalent copy's
+            // temporary cost, unlike the played original's discard cleanup.
             addToBot( Actions::MakeTempCardInDiscard(copy,1) );
             break;
         }
@@ -1263,18 +1269,20 @@ void BattleContext::useAttackCard() {
 
         case CardId::STREAMLINE:
             addToBot( Actions::AttackEnemy(t, calculateCardDamage(c, t, up ? 20 : 15)) );
-            c.updateCost(-1); // this card costs 1 less for the rest of combat
-            if (headlessRngKnown && item.purgeOnUse) {
-                // A replay has the same source UUID. Its ReduceCostAction
-                // also reaches the physical original that already entered a pile.
+            if (headlessRngKnown) {
+                // ReduceCostAction runs after Java's onUseCard hooks, and
+                // visits cardInUse and the piles (including an in-limbo copy).
                 const auto id=c.uniqueId;
                 addToBot({[id](BattleContext &b){
+                    if(b.curCardQueueItem.card.uniqueId==id)b.curCardQueueItem.card.modifyCostForCombat(-1);
+                    if(!b.cardQueue.isEmpty() && !b.cardQueue.front().copyOutsideLimbo && b.cardQueue.front().card.uniqueId==id)
+                        b.cardQueue.front().card.modifyCostForCombat(-1);
                     for(auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})
-                        for(auto &card:*pile)if(card.uniqueId==id)card.updateCost(-1);
+                        for(auto &card:*pile)if(card.uniqueId==id)card.modifyCostForCombat(-1);
                     for(int i=0;i<b.cards.cardsInHand;++i)
-                        if(b.cards.hand[i].uniqueId==id)b.cards.hand[i].updateCost(-1);
+                        if(b.cards.hand[i].uniqueId==id)b.cards.hand[i].modifyCostForCombat(-1);
                 }});
-            }
+            } else c.updateCost(-1);
             break;
 
         case CardId::COMPILE_DRIVER: {
@@ -1303,6 +1311,18 @@ void BattleContext::useAttackCard() {
             const int damage = calculateCardDamage(c, t, (up ? 5 : 3) + c.specialData);
             addToBot( Actions::AttackEnemy(t, damage) );
 
+            if(headlessRngKnown) {
+                // GashAction modifies cardInUse and the three physical piles,
+                // but not the copy waiting in Java's card queue/limbo.
+                addToBot({[](BattleContext &b) {
+                    b.curCardQueueItem.card.specialData+=2;
+                    for(int i=0;i<b.cards.cardsInHand;++i)
+                        if(b.cards.hand[i].id==CardId::CLAW)b.cards.hand[i].specialData+=2;
+                    for(auto *pile:{&b.cards.drawPile,&b.cards.discardPile})
+                        for(auto &other:*pile)if(other.id==CardId::CLAW)other.specialData+=2;
+                }});
+                break;
+            }
             c.specialData += 2;
             for (int i = 0; i < cards.cardsInHand; ++i) {
                 auto &other = cards.hand[i];
@@ -1796,6 +1816,16 @@ void BattleContext::useSkillCard() {
             c.specialData = static_cast<std::int16_t>(reduction + 1);
             const int base=(up ? 8 : 6)-reduction;
             addToBot(Actions::GainBlock(calculateCardBlock(headlessRngKnown?base:std::max(0,base))));
+            if (headlessRngKnown && item.purgeOnUse) {
+                // ModifyBlockAction follows the original instance's UUID.
+                const auto id=c.uniqueId;
+                addToBot({[id](BattleContext &b) {
+                    for (auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})
+                        for (auto &card:*pile) if (card.uniqueId==id) ++card.specialData;
+                    for (int i=0;i<b.cards.cardsInHand;++i)
+                        if (b.cards.hand[i].uniqueId==id) ++b.cards.hand[i].specialData;
+                }});
+            }
             break;
         }
 
@@ -1991,7 +2021,7 @@ void BattleContext::useSkillCard() {
                     bc.player.useEnergy(bc.player.energy);
                 }});
             }
-            addToBot( Actions::EvokeNextOrb(count) );
+            if(!headlessRngKnown || count>0)addToBot(Actions::EvokeNextOrb(count));
             break;
         }
 
@@ -2038,7 +2068,19 @@ void BattleContext::usePowerCard() {
             break;
 
         case CardId::CORRUPTION:
-            addToBot( Actions::BuffPlayer<PS::CORRUPTION>() );
+            if (!headlessRngKnown || !player.hasStatus<PS::CORRUPTION>()) {
+                if (headlessRngKnown) {
+                    // ApplyPowerAction changes the costs when constructed,
+                    // before Mummified Hand chooses a nonzero-cost card.
+                    auto discount=[](CardInstance &card) {
+                        if (card.getType()==CardType::SKILL) card.modifyCostForCombat(-9);
+                    };
+                    for (int i=0;i<cards.cardsInHand;++i) discount(cards.hand[i]);
+                    for (auto *pile:{&cards.drawPile,&cards.discardPile,&cards.exhaustPile})
+                        for (auto &card:*pile) discount(card);
+                }
+                addToBot( Actions::BuffPlayer<PS::CORRUPTION>() );
+            }
             break;
 
         case CardId::COMBUST:
@@ -2257,9 +2299,11 @@ void BattleContext::onUseAttackCard() {
         addToBot( Actions::BuffPlayer<PS::STRENGTH>(1) );
     }
 
-    if (p.hasRelic<R::NECRONOMICON>() && !p.haveUsedNecronomiconThisTurn && !item.freeToPlay && !item.purgeOnUse &&
-        (c.costForTurn >= 2 || (c.isXCost() && item.energyOnUse >= 2))) {
-        queuePurgeCard(c, item.target);
+    const bool necroCost=(c.costForTurn>=2 && (!headlessRngKnown || !c.freeToPlayOnce))
+        || (c.isXCost() && item.energyOnUse>=2);
+    if (p.hasRelic<R::NECRONOMICON>() && !p.haveUsedNecronomiconThisTurn
+        && (headlessRngKnown || !item.freeToPlay) && !item.purgeOnUse && necroCost) {
+        queuePurgeCard(c, item.target,headlessRngKnown);
         p.haveUsedNecronomiconThisTurn = true;
     }
 
@@ -2346,26 +2390,22 @@ void BattleContext::onUseSkillCard() {
     // todo BirdFacedUrn
 
     // ********* Relics onUseCard *********
-    // todo ink bottle/ ornamental fan need to be ordered i believe
-
-    if (p.hasRelic<R::INK_BOTTLE>()) {
-        p.inkBottleCounter++;
-        if (p.inkBottleCounter == 10) {
-            p.inkBottleCounter = 0;
-            addToBot( Actions::DrawCards(1) );
-        }
-    }
-
-    if (p.hasRelic<R::ORANGE_PELLETS>()) {
-        p.orangePelletsCardTypesPlayed.set(static_cast<int>(CardType::SKILL), true); // set bit 0 true
-        if (p.orangePelletsCardTypesPlayed.all()) {
-            p.orangePelletsCardTypesPlayed.reset();
-            addToBot(Actions::RemovePlayerDebuffs());
-        }
-    }
-
-    if (p.hasRelic<R::LETTER_OPENER>()) {
-        if (p.skillsPlayedThisTurn >= 3 &&  p.skillsPlayedThisTurn % 3 == 0) {
+    const auto skillRelics=headlessRngKnown?headlessSkillRelics:
+        std::array<R,3>{R::INK_BOTTLE,R::ORANGE_PELLETS,R::LETTER_OPENER};
+    for(const auto relic:skillRelics) {
+        if(relic==R::INK_BOTTLE && p.hasRelic<R::INK_BOTTLE>()) {
+            if(++p.inkBottleCounter==10) {
+                p.inkBottleCounter=0;
+                addToBot(Actions::DrawCards(1));
+            }
+        } else if(relic==R::ORANGE_PELLETS && p.hasRelic<R::ORANGE_PELLETS>()) {
+            p.orangePelletsCardTypesPlayed.set(static_cast<int>(CardType::SKILL),true);
+            if(p.orangePelletsCardTypesPlayed.all()) {
+                p.orangePelletsCardTypesPlayed.reset();
+                addToBot(Actions::RemovePlayerDebuffs());
+            }
+        } else if(relic==R::LETTER_OPENER && p.hasRelic<R::LETTER_OPENER>()
+                  && p.skillsPlayedThisTurn>=3 && p.skillsPlayedThisTurn%3==0) {
             addToBot(Actions::DamageAllEnemy(5));
         }
     }
@@ -2454,7 +2494,9 @@ void BattleContext::onUsePowerCard() {
     // ********* Relics onUseCard *********
 
     if (p.hasRelic<R::BIRD_FACED_URN>()) {
-        p.heal(2);
+        // Pain's later on-play callback queues HP loss ahead of this heal.
+        if (headlessRngKnown) addToTop(Actions::HealPlayer(2));
+        else p.heal(2);
     }
 
     if (p.hasRelic<R::INK_BOTTLE>()) {
@@ -2564,6 +2606,15 @@ void BattleContext::onUseStatusOrCurseCard() {
 
 }
 
+void BattleContext::refreshHeadlessCorruptionHand(int count) {
+    if (!headlessRngKnown || !player.hasStatus<PS::CORRUPTION>()) return;
+    for (int i=0;i<count;++i) {
+        auto &card=cards.hand[i];
+        if (card.getType()==CardType::SKILL && card.costForTurn!=0)
+            card.modifyCostForCombat(-9);
+    }
+}
+
 void BattleContext::onAfterUseCard() {
     auto &item = curCardQueueItem;
     auto &c = item.card;
@@ -2619,6 +2670,7 @@ void BattleContext::onAfterUseCard() {
 
     if (item.exhaustOnUse && !spoonProc) {
         triggerAndMoveToExhaustPile(c);
+        refreshHeadlessCorruptionHand(cards.cardsInHand);
 
     } else {
         // targetCard.exhaustOnUseOnce = false;
@@ -2639,6 +2691,7 @@ void BattleContext::onAfterUseCard() {
             // we will handle these tasks elsewhere
             if(headlessRngKnown)c.costForTurn=c.cost; // Settled Java Soul clears temporary costs.
             cards.moveToDiscardPile(c);
+            refreshHeadlessCorruptionHand(cards.cardsInHand);
         }
     }
     // TODO these must be done in the cards method itself
@@ -3133,11 +3186,25 @@ void BattleContext::enqueueHeadbuttTail(int slot,HeadbuttTail kind) {
             if (m.isTargetable() && m.hasStatus<MS::MALLEABLE>())
                 m.addBlock(m.getStatus<MS::MALLEABLE>()-1);
             if (kind==HeadbuttTail::MALLEABLE_REACTIVE) Actions::RollMove(slot).actFunc(b);
+        } else if(kind==HeadbuttTail::CURL_UP) {
+            m.addBlock(m.getStatus<MS::CURL_UP>());
+            m.removeStatus<MS::CURL_UP>();
+        } else if(kind==HeadbuttTail::LAGAVULIN_WAKE) {
+            if(m.isTargetable() && m.hasStatus<MS::METALLICIZE>())m.decrementStatus<MS::METALLICIZE>(8);
         } else {
             m.removeStatus<MS::MODE_SHIFT>();m.miscInfo+=10;m.setMove(MMID::THE_GUARDIAN_DEFENSIVE_MODE);
             b.addToBot(Actions::MonsterGainBlock(slot,20));
         }
     }});
+}
+
+void BattleContext::enqueueHeadbuttGremlinHorn() {
+    headbuttGremlinHorn=true;
+    addToBot({[](BattleContext &b) {
+        b.headbuttGremlinHorn=false;
+        Actions::GainEnergy(1).actFunc(b);
+    }});
+    addToBot(Actions::DrawCards(1));
 }
 
 void BattleContext::drawCards(int count) {
@@ -3229,6 +3296,9 @@ void BattleContext::discardAtEndOfTurnHelper() {
     for (int i = temp-1; i >= 0; --i) {
         cards.notifyRemoveFromHand(cards.hand[i]);
         cards.moveToDiscardPile(cards.hand[i]);
+        // Java's moveToDiscardPile triggers onCardDrawOrDiscard after moving
+        // the top card. Corruption settles the remaining hand, not that card.
+        refreshHeadlessCorruptionHand(i);
         ++player.cardsDiscardedThisTurn;
     }
     cards.cardsInHand = 0;
@@ -3238,13 +3308,15 @@ void BattleContext::playTopCardInDrawPile(int monsterTargetIdx, bool exhausts) {
     if (cards.drawPile.empty()) {
         if (!cards.discardPile.empty()) {
             addToTop( Actions::PlayTopCard(monsterTargetIdx, exhausts) );
+            if (headlessRngKnown) onShuffle();
             addToTop( Actions::EmptyDeckShuffle() );
         }
         return;
     }
 
     CardQueueItem item(cards.popFromDrawPile(), monsterTargetIdx, player.energy);
-    item.exhaustOnUse = exhausts;
+    // A queued autoplay exposes its printed exhaust property before useCard.
+    item.exhaustOnUse = exhausts || (headlessRngKnown && item.card.doesExhaust());
     item.autoplay = true;
     item.freeToPlay = true; // todo remove the autoplay boolean? added this instead
     // PlayTopCardAction queues NewQueueCardAction(... immediateCard=false).
@@ -3259,7 +3331,10 @@ void BattleContext::moveToHandHelper(CardInstance c) {
     // Creation effects configure new cards before calling it; Master Reality
     // must not upgrade cards merely because they return to the hand.
     if (cards.cardsInHand < 10) {
-        if (player.hasStatus<PS::CORRUPTION>() && c.getType() == CardType::SKILL) {
+        // Java's Corruption onCardDraw hook is only for drawn cards.
+        // Creating/moving a card into hand keeps its cost until the next
+        // onCardDrawOrDiscard callback.
+        if (!headlessRngKnown && player.hasStatus<PS::CORRUPTION>() && c.getType() == CardType::SKILL) {
             c.setCostForTurn(-9);
         }
         cards.moveToHand(c);
@@ -3311,6 +3386,7 @@ void BattleContext::exhaustSpecificCardInHand(int idx, std::int16_t uniqueId) {
     for (int i = foundIdx; i < cards.cardsInHand; ++i) {
         cards.hand[i] = cards.hand[i+1];
     } // todo fixed the cached variables in cardmanager
+    refreshHeadlessCorruptionHand(cards.cardsInHand);
 }
 
 void BattleContext::restoreRetainedCards(int count) {
@@ -3337,6 +3413,7 @@ void BattleContext::exhaustTopCardInHand() {
     auto &c = cards.hand[--cards.cardsInHand];
     cards.notifyRemoveFromHand(c);
     triggerAndMoveToExhaustPile(c);
+    refreshHeadlessCorruptionHand(cards.cardsInHand);
 }
 
 //void BattleContext::incrementDiscard() { // not for end of turn
@@ -3515,10 +3592,11 @@ int BattleContext::calculateCardBlock(int baseBlock) const {
     return block;
 }
 
-void BattleContext::queuePurgeCard(const CardInstance &c, int target) {
+void BattleContext::queuePurgeCard(const CardInstance &c, int target, bool outsideLimbo) {
     CardQueueItem item;
     item.card = c;
     item.purgeOnUse = true;
+    item.copyOutsideLimbo = outsideLimbo;
     item.target = target;
     item.energyOnUse = curCardQueueItem.energyOnUse;
     item.ignoreEnergyTotal = true;

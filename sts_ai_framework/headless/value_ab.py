@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-import gzip
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -19,6 +19,7 @@ import time
 import uuid
 
 from selectcard.src.value_rules import ValueRule
+from .collection import iter_episode_records
 from . import agent
 from .batch import lane_lock
 from .flow import terminal_facts
@@ -138,16 +139,15 @@ def read_attempt(result, case, rule, out, model_sha, native):
         raise ValueError('Trajectory result differs from replay')
     row['replay'] = replay
     start = before = transition = None
-    with gzip.open(path, 'rt', encoding='utf-8') as source:
-        header = json.loads(next(source))['record']
+    with closing(iter_episode_records(path)) as source:
+        header = next(source)
         policy = header['policy']
         if (header['role'], header['seed'], policy.get('ascension'), policy.get('value_rule'),
                 policy.get('model_sha256'), policy.get('combat_search_settings'),
                 policy.get('attempt_id')) != (case['role'], case['seed'], 10, rule, model_sha,
                                               SEARCH, result['attempt_id']):
             raise ValueError('A/B trajectory identity differs from the manifest')
-        for line in source:
-            entry = json.loads(line)['record']
+        for entry in source:
             if entry['type'] == 'transition':
                 transition = entry
                 if entry['policy'].get('policy') == 'format12-post-action-value':

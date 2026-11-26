@@ -34,6 +34,18 @@ class A15FinetuneTest(unittest.TestCase):
             ft.validate_membership(max(ft.RESERVED, key=int), case["role"], "val", False)
 
     def test_head_training_roundtrip_keeps_frozen_tensors(self):
+        self._check_head_training_roundtrip(device="cpu")
+
+    def test_cuda_request_does_not_fall_back(self):
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "CUDA requested but unavailable"):
+                ft.train_pilot(None, None, None, None, device="cuda")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA GPU")
+    def test_cuda_head_training_roundtrip_keeps_frozen_tensors(self):
+        self._check_head_training_roundtrip(device="cuda")
+
+    def _check_head_training_roundtrip(self, *, device):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             torch.set_num_threads(1)
@@ -58,9 +70,16 @@ class A15FinetuneTest(unittest.TestCase):
             write_dataset(root / "ai", ai, "headless-a15-v1", {"parent_sha256": sha, "coverage": {"passed": True}})
             write_dataset(root / "human", human, "human-a15plus-v1", {"historical_coverage_passed": True})
             with patch.object(ft, "PARENT_SHA", sha):
-                report = ft.train_pilot(root / "ai", root / "human", parent, root / "trials")
+                kwargs = {"device": "cuda"} if device == "cuda" else {}
+                report = ft.train_pilot(root / "ai", root / "human", parent, root / "trials", **kwargs)
+            self.assertEqual(torch.device(report["runtime"]["device"]).type, device)
             self.assertEqual(len(report["trials"]), 3)
+            if device == "cuda":
+                self.assertEqual(report["cuda_preflight"]["batch_size"], 64)
+                self.assertFalse(report["runtime"]["tf32"])
+                self.assertTrue(all(t["cuda_memory"]["peak_allocated_mib"] > 0 for t in report["trials"]))
             child, _, _ = load_checkpoint(root / "trials/epoch-1.pth")
+            self.assertTrue(all(t.device.type == "cpu" for t in child["model_state_dict"].values()))
             ft.audit_frozen(child["model_state_dict"], ancestor["model_state_dict"])
             self.assertTrue(any(name.startswith("value_head.") and not torch.equal(
                 value, ancestor["model_state_dict"][name]) for name, value in child["model_state_dict"].items()))

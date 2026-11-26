@@ -39,6 +39,12 @@ class HeadlessActionOrderTests(unittest.TestCase):
         self.assertTrue(result['supported'], result)
         return result
 
+    def predict_attack(self):
+        result = self.worker.execute({'operation': 'predict', 'snapshot': self.s,
+            'command': {'type': 'CARD', 'card_index': 0, 'monster_index': 0}}, 1000)
+        self.assertTrue(result['supported'], result)
+        return result['expected_after']
+
     def test_glacier_evokes_oldest_dark_first_before_selecting_the_next_target(self):
         self.p.update(hand=[card('Glacier', 101, 2)], max_orbs=2, orbs=[
             {'lookup_key': 'Dark', 'evoke_amount': 12},
@@ -159,6 +165,34 @@ class HeadlessActionOrderTests(unittest.TestCase):
         result = self.predict_end()
         self.assertEqual([c['id'] for c in result['expected_after']['discard_pile']], ['Bash'])
 
+    def test_mayhem_empty_deck_shuffle_triggers_sundial(self):
+        self.p.update(chosen_class_name='IRONCLAD',hand=[],
+                      draw_pile=[card('Strike_R',110+i) for i in range(5)],
+                      discard_pile=[card('Defend_R',201)],
+                      relics=[{'relic_id':'Sundial','counter':1}])
+        self.p['creature']['powers']=[{'power_id':'Mayhem','amount':1}]
+        self.assertEqual(self.predict_end()['expected_native_key'][4][26],2)
+
+    def test_doubled_attack_does_not_count_a_replay_on_a_dying_target(self):
+        self.p.update(chosen_class_name='IRONCLAD',hand=[card('Strike_R',101)])
+        self.p['creature']['powers']=[{'power_id':'Double Tap','amount':1}]
+        self.enemies.append(copy.deepcopy(self.enemies[0]))
+        for monster,hp in zip(self.enemies,(1,40),strict=True):
+            monster['creature'].update(current_health=hp,current_block=0,powers=[])
+        result=self.worker.execute({'operation':'predict','snapshot':self.s,
+            'command':{'type':'CARD','card_index':0,'monster_index':0}},1000)
+        self.assertTrue(result['supported'],result)
+        self.assertEqual(result['expected_native_key'][4][35:37],[1,1])
+
+    def test_prismatic_shard_imports_orb_history_for_non_defect(self):
+        self.p.update(chosen_class_name='IRONCLAD',max_orbs=1,
+                      orbs=[{'lookup_key':'Frost','evoke_amount':5}],
+                      orbs_channeled_this_combat=[{'lookup_key':'Frost'},{'lookup_key':'Lightning'}],
+                      relics=[{'relic_id':'PrismaticShard','counter':-1}])
+        result=self.worker.execute({'operation':'fingerprint','snapshot':self.s},1000)
+        self.assertTrue(result['supported'],result)
+        self.assertEqual(result['native_key'][4][43:45],[1,1])
+
     def test_loop_captures_focus_before_queued_bias_reduction(self):
         self.p.update(hand=[], discard_pile=[], max_orbs=1,
                       orbs=[{'lookup_key':'Frost','evoke_amount':7}])
@@ -169,11 +203,119 @@ class HeadlessActionOrderTests(unittest.TestCase):
 
     def test_corruption_settles_zero_cost_skill_before_end_turn_discard(self):
         discounted=card('Defend_R',101,2);discounted['cost_for_turn']=0
-        self.p.update(chosen_class_name='IRONCLAD',hand=[discounted],discard_pile=[])
+        self.p.update(chosen_class_name='IRONCLAD',hand=[discounted,card('Strike_R',102)],discard_pile=[])
         self.p['draw_pile']=[card('Strike_R',200+i) for i in range(8)]
         self.p['creature']['powers']=[{'power_id':'Corruption','amount':-1}]
         found=next(c for c in self.predict_end()['expected_after']['discard_pile'] if c['id']=='Defend_R')
         self.assertEqual((found['cost'],found['turn_cost']),(0,0))
+
+    def test_corruption_does_not_reprice_the_card_discarded_before_the_callback(self):
+        discounted=card('Defend_R',101,2);discounted['cost_for_turn']=0
+        self.p.update(chosen_class_name='IRONCLAD',hand=[card('Strike_R',102),discounted],discard_pile=[])
+        self.p['draw_pile']=[card('Strike_R',200+i) for i in range(8)]
+        self.p['creature']['powers']=[{'power_id':'Corruption','amount':-1}]
+        found=next(c for c in self.predict_end()['expected_after']['discard_pile'] if c['id']=='Defend_R')
+        self.assertEqual((found['cost'],found['turn_cost']),(2,2))
+
+    def test_corruption_discounts_piles_before_mummified_hand(self):
+        self.p.update(chosen_class_name='IRONCLAD',
+                      hand=[card('Corruption',101,3), card('Defend_R',102,2),card('Strike_R',103,1)],
+                      draw_pile=[card('Defend_R',104)],discard_pile=[card('Shrug It Off',105)],
+                      exhaust_pile=[card('Warcry',106,1)],relics=[{'relic_id':'Mummified Hand','counter':-1}])
+        result=self.predict()['expected_after']
+        self.assertEqual([(c['id'],c['cost'],c['turn_cost']) for c in result['hand']],
+                         [('Defend_R',0,0),('Strike_R',1,0)])
+        for pile in ('draw_pile','discard_pile','exhaust_pile'):
+            self.assertEqual([(c['cost'],c['turn_cost']) for c in result[pile]],[(0,0)])
+
+    def test_corruption_reprices_remaining_hand_after_attack_cleanup(self):
+        self.p.update(chosen_class_name='IRONCLAD',
+                      hand=[card('Strike_R',101),card('Defend_R',102,2)])
+        self.p['creature']['powers']=[{'power_id':'Corruption','amount':-1}]
+        result=self.predict_attack()
+        self.assertEqual([(c['cost'],c['turn_cost']) for c in result['hand']],[(0,0)])
+
+    def test_zero_energy_multicast_keeps_the_orb(self):
+        self.p.update(hand=[card('Multi-Cast',101,-1)],energy_panel_total_energy=0,max_orbs=2,
+                      orbs=[{'lookup_key':'Frost','evoke_amount':5},
+                            {'lookup_key':'Frost','evoke_amount':5}])
+        result=self.predict()['expected_after']
+        self.assertEqual([o['id'] for o in result['orbs']],['Frost','Frost'])
+        self.assertEqual(result['block'],0)
+
+    def test_unsupported_speculative_boundary_does_not_abort_search(self):
+        self.p.update(chosen_class_name='WATCHER',hand=[card('Omniscience',101,4,exhaust=True)],
+                      energy_panel_total_energy=4,draw_pile=[card('Strike_P',200),card('Defend_P',201)])
+        for potion in self.p['potions']:potion['id']='Potion Slot'
+        self.p['creature']['powers']=[{'power_id':'DuplicationPower','amount':1}]
+        direct=self.worker.execute({'operation':'predict','snapshot':self.s,
+            'command':{'type':'CARD','card_index':0,'monster_index':-1}},1000)
+        self.assertEqual((direct['supported'],direct.get('reason')),(False,'fetch_autoplay_queued_item'))
+        result=self.worker.execute({'snapshot':self.s,'search_profile':'DEEP',
+                                    'max_expansions':15000,'timeout_ms':0},1000)
+        self.assertTrue(result['supported'],result)
+        self.assertIn('"type":"END"',result['commands'][0]['command'])
+
+    def test_infernal_blade_copies_blood_for_blood_with_current_damage_discount(self):
+        self.p.update(chosen_class_name='IRONCLAD',hand=[card('Infernal Blade',101,1,exhaust=True)],
+                      damaged_this_combat=2)
+        self.s['_combat_card_pools']={k:['Blood for Blood'] for k in
+                                     ('any','attacks','skills','powers','colorless','common','uncommon','rare')}
+        result=self.predict()['expected_after']
+        self.assertEqual([(c['id'],c['cost'],c['turn_cost']) for c in result['hand']],
+                         [('Blood for Blood',2,0)])
+
+    def test_bird_faced_urn_heals_after_pain_hp_loss(self):
+        self.p.update(hand=[card('Defragment',101),card('Pain',102,-2)],
+                      relics=[{'relic_id':'Bird Faced Urn','counter':-1}])
+        self.p['creature']['current_health']=self.p['creature']['max_health']
+        self.assertEqual(self.predict()['expected_after']['hp'],self.p['creature']['max_health'])
+
+    def test_streamline_updates_both_costs_from_a_positive_discount(self):
+        attack=card('Streamline',101,2)
+        attack['cost_for_turn']=1
+        self.p['hand']=[attack]
+        self.enemies[0]['creature'].update(current_health=100,max_health=100)
+        result=self.worker.execute({'operation':'predict','snapshot':self.s,
+            'command':{'type':'CARD','card_index':0,'monster_index':0}},1000)
+        self.assertTrue(result['supported'],result)
+        self.assertEqual([(c['id'],c['cost'],c['turn_cost']) for c in result['expected_after']['discard_pile']],
+                         [('Streamline',0,0)])
+
+    def test_necronomicon_sees_streamlines_cost_before_reduction(self):
+        self.p.update(hand=[card('Streamline',101,2)],energy_panel_total_energy=3,
+                      relics=[{'relic_id':'Necronomicon','counter':-1,
+                               '_private':{'Necronomicon.activated':True}}])
+        self.enemies[0]['creature'].update(current_health=100,max_health=100,current_block=0,powers=[])
+        result=self.predict_attack()
+        self.assertEqual(result['monsters'][0]['hp'],70)
+        self.assertEqual([(c['cost'],c['turn_cost']) for c in result['discard_pile']],[(0,0)])
+
+    def test_free_attack_does_not_trigger_necronomicon(self):
+        self.p.update(chosen_class_name='WATCHER',hand=[card('Strike_P',101,3)],
+                      energy_panel_total_energy=0,relics=[{'relic_id':'Necronomicon','counter':-1,
+                      '_private':{'Necronomicon.activated':True}}])
+        self.p['creature']['powers']=[{'power_id':'FreeAttackPower','amount':1}]
+        self.enemies[0]['creature'].update(current_health=100,max_health=100,current_block=0,powers=[])
+        self.assertEqual(self.predict_attack()['monsters'][0]['hp'],94)
+
+    def test_claw_growth_does_not_apply_to_in_flight_duplicate(self):
+        self.p.update(hand=[card('Gash',101,0,base_damage=5)],
+                      discard_pile=[card('Gash',102,0,base_damage=3)])
+        self.p['creature']['powers']=[{'power_id':'DuplicationPower','amount':1}]
+        self.enemies[0]['creature'].update(current_health=100,max_health=100,current_block=0,powers=[])
+        result=self.predict_attack()
+        self.assertEqual(result['monsters'][0]['hp'],90)
+
+    def test_whirlwind_resolves_rage_before_hits_and_thorn_replies(self):
+        self.p.update(chosen_class_name='IRONCLAD',hand=[card('Whirlwind',101,-1)],
+                      energy_panel_total_energy=2,relics=[])
+        self.p['creature'].update(current_block=5,powers=[{'power_id':'Rage','amount':5}])
+        self.enemies[0]['creature'].update(current_health=100,max_health=100,current_block=0,
+                                          powers=[{'power_id':'Thorns','amount':3}])
+        hp=self.p['creature']['current_health']
+        result=self.predict()['expected_after']
+        self.assertEqual((result['hp'],result['block'],result['monsters'][0]['hp']),(hp,4,90))
 
     def test_glass_knife_replay_observes_first_copy_damage_decay(self):
         knife=card('Glass Knife',101,base_damage=8)

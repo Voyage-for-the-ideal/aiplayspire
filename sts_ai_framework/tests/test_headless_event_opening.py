@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from sts_ai_framework.headless.event_receipts import (
     Stream, _opening_piles, _opening_relic_counters, _opening_snecko_costs,
-    _bandits_pay, _toolbox_offers, toolbox_event_pick_receipt,
+    _bandits_pay, _toolbox_offers, _victory_hp, toolbox_event_pick_receipt,
 )
 from sts_ai_framework.models import Card, MonsterState, PlayerState, RelicState
 from sts_ai_framework.tests.test_headless_combat import combat_raw
@@ -26,6 +26,14 @@ def streams():
 
 
 class OpeningRelicsTests(unittest.TestCase):
+    def test_combat_exit_checks_meat_threshold_before_burning_blood(self):
+        def hp(names, start):
+            return _victory_hp([{'id':name} for name in names],{'hp':start,'max_hp':80})
+        relics=['Burning Blood','Meat on the Bone']
+        self.assertEqual(hp(relics,40),58)
+        self.assertEqual(hp(relics,41),47)
+        self.assertEqual(hp(relics+['Magic Flower'],40),67)
+        self.assertEqual(hp(relics+['Mark of the Bloom'],40),40)
     def test_masked_bandits_payment_binds_all_target_rolls(self):
         original=streams()
         rolls=Stream(original['streams']['headless'])

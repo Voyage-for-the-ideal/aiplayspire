@@ -10,13 +10,24 @@ from battle_engine.state import projection, context
 from sts_ai_framework.headless.combat import (CombatPlan, HeadlessCombatBridge, verify_combat_effect,
     SCHEMA, STREAMS, MODELLED, RNG_POLICY, _private_invariants, _lagavulin_progress, _thief_progress, _champ_progress,
     is_gambler_selection, _gambler_evidence, is_liquid_selection, is_native_combat_selection, _liquid_evidence,
-    _omniscience_scry_source, _omniscience_scry_play, _selection_queue)
+    _omniscience_scry_source, _omniscience_scry_play, _omniscience_discard_source, _selection_queue)
 from sts_ai_framework.headless.state import HeadlessContractError
 from sts_ai_framework.headless.event_receipts import _colosseum_wave_deck
 from sts_ai_framework.tests.test_headless_state import observation, card
 
 
 class SlimeLatchTest(unittest.TestCase):
+    def test_omniscience_discard_binds_survivor_and_its_source_uuid(self):
+        raw={'interaction':{'selection':{'purpose':'omniscience'}},
+             'cardSelection':{'options':[{'id':'Survivor','uuid':'chosen'},{'id':'Strike_G','uuid':'attack'}]}}
+        pred={'expected_screen':'HAND_SELECT',
+              'expected_menu_picker':{'kind':'hand','purpose':'discard','count':1,'source_uuid':'chosen'}}
+        cmd={'type':'GRID_SELECT','card_index':0}
+        self.assertEqual(_omniscience_discard_source(raw,cmd,pred),'chosen')
+        self.assertIsNone(_omniscience_discard_source(raw,dict(cmd,card_index=1),pred))
+        for mutation in ({'count':2},{'source_uuid':'stale'},{'purpose':'exhaust'}):
+            bad=dict(pred,expected_menu_picker=dict(pred['expected_menu_picker'],**mutation))
+            self.assertIsNone(_omniscience_discard_source(raw,cmd,bad))
     def test_opening_chip_continuations_require_their_owners(self):
         plasma={'state_class':'savestate.actions.SelectionPlasmaEnergyActionState',
                 'state':{'orb_slot':0,'amount':1}}
@@ -738,6 +749,35 @@ class CombatContractTest(unittest.TestCase):
 
 
 
+class MeditateTerminalReceiptTests(unittest.TestCase):
+    def test_terminal_requires_the_observed_movement_and_lethal_effect(self):
+        from sts_ai_framework.headless.interaction import _meditate_victory
+        rng=combat_raw()['combat']['snapshot']['_headless_rng']
+        scope=dict(seed=8,floor=6,act=1,room='MonsterRoom',map=[],history={},observedKeys={})
+        player=dict(hp=21,maxHp=40,gold=0,masterDeck=[],potions=[],hand=[{'uuid':'held'}],
+                    discardPile=[{'uuid':'pick'},{'uuid':'keep'}],powers=[{'id':'Panache','amount':5}])
+        foe=dict(id='Cultist',hp=9,block=0,isDying=False,halfDead=False,isEscaping=False)
+        receipt=dict(rng=rng,turn=2,room_class='MonsterRoom',battle_over=False,player_dead=False,
+                     active_monsters=1,played_card_uuids=['meditate'])
+        before=dict(scope,phase='CARD_SELECT',roomPhase='COMBAT',player=player,monsters=[foe],combat_receipt=receipt)
+        witness=dict(schema='headless-meditate-resolution-v1',source_uuid='meditate',turn=2,
+                     movement=dict(selected_uuids=['pick'],hand_before=['held'],discard_before=['pick','keep'],
+                                   hand_after=['held','pick'],discard_after=['keep']),
+                     kill=dict(kind='panache',monster_id='Cultist',monster_hp=9,monster_block=0,damage=10,
+                               player_hp=21,blocked_attack=None))
+        after=dict(scope,phase='REWARD',roomPhase='COMPLETE',player=copy.deepcopy(player),
+                   combat_receipt=dict(receipt,battle_over=True,active_monsters=0),
+                   driver_receipt=dict(method='chooseGridCard',card_uuid='pick',sequence=3,meditate_resolution=witness))
+        self.assertTrue(_meditate_victory(before,after,['pick'],3))
+        for mutate in (
+                lambda d:d['driver_receipt'].pop('meditate_resolution'),
+                lambda d:d['driver_receipt']['meditate_resolution']['movement'].update(hand_after=['held']),
+                lambda d:d['driver_receipt']['meditate_resolution']['kill'].update(damage=8),
+                lambda d:d['driver_receipt']['meditate_resolution'].update(source_uuid='other')):
+            bad=copy.deepcopy(after);mutate(bad)
+            self.assertFalse(_meditate_victory(before,bad,['pick'],3))
+
+
 class OmniscienceRewardReceiptTests(unittest.TestCase):
     def test_killing_attack_binds_the_chosen_uuid_and_stable_victory_facts(self):
         import copy
@@ -745,7 +785,7 @@ class OmniscienceRewardReceiptTests(unittest.TestCase):
         streams=combat_raw()['combat']['snapshot']['_headless_rng']['streams']
         chosen=dict(id='SashWhip',uuid='selected-card',type='ATTACK')
         other=dict(id='Strike_P',uuid='master-card',timesUpgraded=0,misc=0,cost=1,costForTurn=1)
-        player=dict(hp=33,maxHp=80,gold=10,masterDeck=[other],potions=[{'id':'Potion Slot'}])
+        player=dict(hp=33,maxHp=80,gold=10,masterDeck=[other],potions=[{'id':'Potion Slot'}],relics=[])
         before=dict(player=player,cardSelection={'options':[chosen]},
                     interaction={'selection':{'purpose':'omniscience'}})
         after=dict(phase='REWARD',player=copy.deepcopy(player),combat_receipt={'rng':{'streams':streams}},
@@ -774,7 +814,7 @@ class OmniscienceRewardReceiptTests(unittest.TestCase):
         chosen=dict(id='LessonLearned',uuid='lesson',type='ATTACK')
         deck=[dict(id='Strike_P',uuid='one',timesUpgraded=0,misc=0,cost=1,costForTurn=1),
               dict(id='Eruption',uuid='two',timesUpgraded=0,misc=0,cost=2,costForTurn=2)]
-        before=dict(player=dict(hp=30,maxHp=70,gold=5,masterDeck=deck,potions=[]),
+        before=dict(player=dict(hp=30,maxHp=70,gold=5,masterDeck=deck,potions=[],relics=[]),
                     cardSelection={'options':[chosen]},interaction={'selection':{'purpose':'omniscience'}})
         after=copy.deepcopy(before);after.update(phase='REWARD',combat_receipt={'rng':{'streams':streams}},
             driver_receipt=dict(method='chooseGridCard',args=[0],sequence=9,card_uuid=chosen['uuid']))

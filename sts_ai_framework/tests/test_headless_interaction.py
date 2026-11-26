@@ -1081,6 +1081,19 @@ class SelectionBridgeTest(unittest.TestCase):
             else: after["player"]["masterDeck"].append(card(15))
             self.assertEqual(verify_effect(plan, state_frame(bridge, after, 1)).status, "APPLIED")
 
+    def test_duplicate_accepts_uncalculated_combat_values_but_keeps_persistent_stats(self):
+        bridge = IroncladInteractionBridge()
+        original = card(id='Genetic Algorithm', type='SKILL', baseBlock=7, block=7, damage=0, misc=7)
+        source = selection("duplicate", options=[original], auto_confirm=True)
+        source['player']['masterDeck'] = [original]
+        plan = choose(bridge, state_frame(bridge, source))
+        after = raw('MAP')
+        copied = dict(original, uuid=card(15)['uuid'], damage=-1, block=-1)
+        after['player']['masterDeck'] = [original, copied]
+        self.assertEqual(verify_effect(plan, state_frame(bridge, after, 1)).status, 'APPLIED')
+        after['player']['masterDeck'][1] = dict(copied, baseBlock=8)
+        self.assertEqual(verify_effect(plan, state_frame(bridge, after, 2)).status, 'UNVERIFIED')
+
 
 class GuardBridgeTest(unittest.TestCase):
     def test_stale_menu_cross_run_and_ack(self):

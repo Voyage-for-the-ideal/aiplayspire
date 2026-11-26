@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import gzip
+from .collection import iter_episode_records
 import json
 import os
 from pathlib import Path
@@ -185,31 +186,29 @@ def read_episode(path, case, manifest, result, worker):
     collected, exclusions = [], Counter()
     before = prior = transition = footer = None
     passed = died = False
-    with gzip.open(path, "rt", encoding="utf-8") as source:
-        for line in source:
-            row = json.loads(line)["record"]
-            if row["type"] == "transition":
-                transition = row
-            elif row["type"] == "footer":
-                footer = row
-            elif row["type"] == "observation":
-                raw = row["state"]
-                mapped = game.map_state(raw, run_id=run, sequence=row["sequence"])
-                if before is None and (raw["floor"], raw["ascension"]) != (0, 15):
-                    raise RuntimeError("A15 episode did not start on the expected floor and ascension")
-                if transition is not None:
-                    passed |= boss_win(before["state"], raw, transition["effect"])
-                    died |= boss_room(before["state"]) and raw["phase"] == "GAME_OVER"
-                    choice = reward_candidate(before, transition, bridge, run)
-                    if choice is not None:
-                        actual = value_state_payload(mapped)
-                        predicted = engine._apply_choice(value_state_payload(prior), choice)
-                        if value_fingerprint(actual) == value_fingerprint(predicted):
-                            collected.append((str(row["sequence"]), actual))
-                        else:
-                            exclusions["candidate_after_state_mismatch"] += 1
-                    transition = None
-                before, prior = row, mapped
+    for row in iter_episode_records(path):
+        if row["type"] == "transition":
+            transition = row
+        elif row["type"] == "footer":
+            footer = row
+        elif row["type"] == "observation":
+            raw = row["state"]
+            mapped = game.map_state(raw, run_id=run, sequence=row["sequence"])
+            if before is None and (raw["floor"], raw["ascension"]) != (0, 15):
+                raise RuntimeError("A15 episode did not start on the expected floor and ascension")
+            if transition is not None:
+                passed |= boss_win(before["state"], raw, transition["effect"])
+                died |= boss_room(before["state"]) and raw["phase"] == "GAME_OVER"
+                choice = reward_candidate(before, transition, bridge, run)
+                if choice is not None:
+                    actual = value_state_payload(mapped)
+                    predicted = engine._apply_choice(value_state_payload(prior), choice)
+                    if value_fingerprint(actual) == value_fingerprint(predicted):
+                        collected.append((str(row["sequence"]), actual))
+                    else:
+                        exclusions["candidate_after_state_mismatch"] += 1
+                transition = None
+            before, prior = row, mapped
     if sha(path) != proof["episode_sha256"]:
         raise RuntimeError("Episode changed during export")
     if before is None:

@@ -10,7 +10,7 @@ from sts_ai_framework.llm_agent_parts.choice_mixin import ChoiceMixin
 from sts_ai_framework.llm_agent_parts.decision_mixin import DecisionMixin
 from sts_ai_framework.llm_agent_parts.event_expectimax import decide_event, event_state_payload, score_choice
 from sts_ai_framework.llm_agent_parts.info_prompt_mixin import InfoPromptMixin
-from sts_ai_framework.models import ActionType, Card, GameState, RelicState, RewardChoice
+from sts_ai_framework.models import ActionType, Card, GameAction, GameState, RelicState, RewardChoice
 from sts_ai_framework.policy_runtime import PolicyAgent
 from sts_ai_framework.__main__ import _is_action_effective
 
@@ -57,6 +57,17 @@ def event(kind, choices, status="KNOWN"):
         "id": "Test Event", "class_name": "TestEvent", "phase": "INTRO",
         "semantics_status": status, "decision_kind": kind, "choices": choices,
     }
+
+
+def mind_bloom_event(floor):
+    third = ([{"type": "gain_gold", "amount": 999}, {"type": "add_card", "card_id": "Normality", "amount": 2}]
+             if floor % 50 <= 40 else [{"type": "full_heal"}, {"type": "add_card", "card_id": "Doubt", "amount": 1}])
+    return dict(event("COMPLEX", [
+        dict(choice(0, [{"type": "start_combat", "encounter": "Mind Bloom Boss Battle"},
+                        {"type": "random_relic", "pool": "RARE"}], "COMBAT"), kind="COMBAT"),
+        choice(1, [{"type": "upgrade_all_cards"}, {"type": "obtain_relic", "relic_id": "Mark of the Bloom"}]),
+        choice(2, third),
+    ]), id="MindBloom", class_name="MindBloom")
 
 
 def match_choice(slot, action_index=None, card_id=None, enabled=True):
@@ -486,6 +497,36 @@ class StructuredEventTests(unittest.TestCase):
                     self.assertEqual("combat_hp_threshold", policy.last_behavior["reason"])
                     value_engine.evaluate_state.assert_not_called()
                     policy._score.assert_not_called()
+
+    def test_mind_bloom_hp_and_floor_rule_precedes_both_models(self):
+        for floor, hp, max_hp, rule_choice in [
+            (40, 9, 80, 0), (41, 9, 80, 0), (42, 9, 80, 0),
+            (42, 7, 80, 2), (42, 8, 81, 2),
+            (42, 8, 80, None), (41, 7, 80, None), (40, 7, 80, None), (90, 7, 80, None),
+        ]:
+            with self.subTest(floor=floor, hp=hp, max_hp=max_hp):
+                menu = mind_bloom_event(floor)
+                state = make_state(menu, hp=hp, choice_list=[c["label"] for c in menu["choices"]])
+                state.floor = floor
+                state.player.max_hp = max_hp
+                value_engine = Mock()
+                agent = Harness(value_engine)
+                policy = object.__new__(PolicyAgent)
+                policy.baseline = agent
+                policy.mode = "policy"
+                policy.enabled_types = {"EVENT"}
+                policy._score = Mock(return_value=(GameAction(type=ActionType.CHOOSE, choice_index=1), []))
+                action = policy.choose_action(state)
+                self.assertEqual(ActionType.CHOOSE, action.type)
+                if rule_choice is None:
+                    policy._score.assert_called_once_with(state)
+                    self.assertEqual(1, action.choice_index)
+                else:
+                    self.assertEqual(rule_choice, action.choice_index)
+                    self.assertEqual("mind_bloom_hp_floor", policy.last_behavior["reason"])
+                    self.assertEqual("COMBAT" if rule_choice == 0 else "NONE", agent._pending_event["followup"])
+                    policy._score.assert_not_called()
+                value_engine.evaluate_state.assert_not_called()
 
     def test_sphere_fight_confirmation_remains_forced(self):
         confirm = event("FORCED", [dict(choice(0, followup="COMBAT"), kind="CONTINUE")])

@@ -1,4 +1,4 @@
-"""CPU value-head pilot; separates training, offline selection and online acceptance."""
+"""Value-head pilot; separates training, offline selection and online acceptance."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import random
 import statistics
+import sys
 
 import numpy as np
 import torch
@@ -72,6 +73,29 @@ def inherited_objective(obj):
     finally:
         for k, v in before.items():
             setattr(Config, k, v)
+
+
+@contextmanager
+def cuda_ieee_fp32():
+    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    if hasattr(torch.backends, "fp32_precision"):
+        knobs = [(backend, "fp32_precision", "ieee") for backend in (torch.backends, matmul, cudnn)]
+    else:
+        knobs = [(backend, "allow_tf32", False) for backend in (matmul, cudnn)]
+    previous = [(backend, attr, getattr(backend, attr)) for backend, attr, _ in knobs]
+    try:
+        for backend, attr, value in knobs:
+            setattr(backend, attr, value)
+        with torch.autocast(device_type="cuda", enabled=False):
+            yield
+    finally:
+        for backend, attr, value in reversed(previous):
+            setattr(backend, attr, value)
+
+
+def cuda_peak(device):
+    return dict(peak_allocated_mib=round(torch.cuda.max_memory_allocated(device) / 2**20, 1),
+                peak_reserved_mib=round(torch.cuda.max_memory_reserved(device) / 2**20, 1))
 
 
 def validate_membership(seed, role, split, is_ai):
@@ -137,6 +161,8 @@ def batches(ai, human, rng):
 
 
 def run_batch(model, batch):
+    device = next(model.parameters()).device
+    batch = tuple(t.to(device) for t in batch)
     base, context, keys = _split_batch(batch, model.model_config["use_map_context"])
     seq, upgrades, counts, globals_, characters, bosses, _, _, _, _ = base
     kwargs = {} if context is None else dict(keys_features=context[0], map_rooms=context[1], map_flags=context[2],
@@ -155,6 +181,15 @@ def training_loss(model, batch, band_weights, hazard_rates, eggs):
     monoton = monotonic_counterfactual_loss(model, logits, seq, upgrades, counts, globals_, characters,
         bosses, floors, eggs, context=context, key_labels=key_labels, key_masks=key_masks)
     return losses["total"] + Config.MONOTONIC_LOSS_WEIGHT * monoton
+
+
+def backward_batch(model, batch, band_weights, hazard_rates, eggs, parameters):
+    loss = training_loss(model, batch, band_weights, hazard_rates, eggs)
+    if not torch.isfinite(loss):
+        raise ValueError("Non-finite A15 loss")
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(parameters, SETTINGS["gradient_clip"], error_if_nonfinite=True)
+    return loss.detach()
 
 
 def macro_by_seed(groups):
@@ -178,19 +213,19 @@ def evaluate(model, records, common_rates, *, historical=False):
             floor, y, mask, last = base[-4:]
             d = distribution(output, floor, model.model_config["resolution_mode"])
             pred = torch.cat((d["milestones"], d["heart_probability"][:, None]), 1).cpu().numpy()
-            f, t, known = floor.numpy(), last.numpy(), mask[:, -1].bool().numpy()
+            f, t, known = floor.cpu().numpy(), last.cpu().numpy(), mask[:, -1].bool().cpu().numpy()
             endpoints = np.array((17, 34, 51, 57))
             reached = t[:, None] >= endpoints
             valid = (f[:, None] < endpoints) & (known[:, None] | reached)
             if historical:
                 probs.append(pred)
-                labels.append(np.column_stack((reached, y[:, -1].numpy())))
+                labels.append(np.column_stack((reached, y[:, -1].cpu().numpy())))
                 masks.append(np.column_stack((valid, known)))
                 weights.extend(1/row_counts[seed] for seed, _ in chunk)
                 continue
             p34 = np.clip(pred[:, 1].astype(np.float64), 1e-7, 1-1e-7)
             bce = -np.where(reached[:, 1], np.log(p34), np.log1p(-p34))
-            err = np.abs(d["expected_floor"].numpy().astype(np.float64) - t)
+            err = np.abs(d["expected_floor"].cpu().numpy().astype(np.float64) - t)
             for i, (seed, _) in enumerate(chunk):
                 if valid[i, 1] and 17 <= f[i] <= 32:
                     near[seed].append(float(bce[i]))
@@ -216,13 +251,39 @@ def offline_gate(parent, candidate):
             candidate["human_common_nll"] <= parent["human_common_nll"] + .02)
 
 
-def train_pilot(ai_dir, human_dir, parent_path, out):
+def train_pilot(ai_dir, human_dir, parent_path, out, *, device="cpu"):
+    if device not in ("cpu", "cuda"):
+        raise ValueError("A15 device must be cpu or cuda")
+    if device == "cpu":
+        return _train_pilot(ai_dir, human_dir, parent_path, out, torch.device("cpu"))
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable; A15 training did not fall back to CPU")
+    target = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.reset_peak_memory_stats(target)
+    try:
+        with cuda_ieee_fp32():
+            return _train_pilot(ai_dir, human_dir, parent_path, out, target)
+    except torch.OutOfMemoryError:
+        print(json.dumps(dict(event="cuda_oom", device=str(target), **cuda_peak(target))),
+              file=sys.stderr, flush=True)
+        raise
+
+
+def _train_pilot(ai_dir, human_dir, parent_path, out, device):
+    on_cuda = device.type == "cuda"
+    runtime = dict(device=str(device), precision="fp32", torch=str(torch.__version__))
+    if on_cuda:
+        runtime.update(gpu=torch.cuda.get_device_name(device), cuda=torch.version.cuda, tf32=False)
     ai_manifest = audit_files(ai_dir, "headless-a15-v1")
     human_manifest = audit_files(human_dir, "human-a15plus-v1")
     if not ai_manifest["coverage"]["passed"] or not human_manifest["historical_coverage_passed"]:
         raise ValueError("A15 role/split coverage gate failed; see the dataset manifest")
     if file_sha256(parent_path) != PARENT_SHA or ai_manifest["parent_sha256"] != PARENT_SHA:
         raise ValueError("A15 parent does not match the frozen checkpoint")
+    out = Path(out)
+    if out.exists():
+        raise FileExistsError(out)
+    print(json.dumps(dict(event="loading_a15", runtime=runtime)), flush=True)
     torch.set_num_threads(4)
     torch.manual_seed(SETTINGS["seed"])
     rng = random.Random(SETTINGS["seed"])
@@ -239,11 +300,12 @@ def train_pilot(ai_dir, human_dir, parent_path, out):
     human = load_records(human_dir, vocabulary, encoder, architecture, is_ai=False)
     model = STSValueNetwork(**architecture).cpu()
     model.load_state_dict(parent["model_state_dict"])
+    checkpoint_model = copy.deepcopy(model) if on_cuda else model
+    model.to(device)
+    band_weights = band_weights.to(device)
+    rates = torch.as_tensor(rates, dtype=torch.float32, device=device)
     parameters = configure_head(model)
-    optimizer = torch.optim.AdamW(parameters, lr=SETTINGS["lr"], weight_decay=SETTINGS["weight_decay"])
     eggs = [vocabulary.item2id[n] for n in EGG_RELIC_IDS if n in vocabulary.item2id]
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=False)
     fingerprints = {name: file_sha256(Path(p) / "dataset_manifest.json")
                     for name, p in (("ai", ai_dir), ("historical", human_dir))}
 
@@ -255,34 +317,55 @@ def train_pilot(ai_dir, human_dir, parent_path, out):
         return result
 
     with inherited_objective(objective):
+        preflight = None
+        if on_cuda:
+            smoke_batch = next(batches(ai["train"], human["train"], random.Random(SETTINGS["seed"])))
+            if len(smoke_batch[0]) != SETTINGS["batch_size"]:
+                raise ValueError("CUDA preflight requires a full A15 batch")
+            model.eval()
+            with torch.random.fork_rng(devices=[device.index]):
+                loss = backward_batch(model, smoke_batch, band_weights, rates, eggs, parameters)
+            model.zero_grad(set_to_none=True)
+            checkpoint_model.load_state_dict(model.state_dict())
+            if not all(torch.equal(t, parent["model_state_dict"][name])
+                       for name, t in checkpoint_model.state_dict().items()):
+                raise ValueError("CUDA preflight changed a parent tensor")
+            preflight = dict(batch_size=len(smoke_batch[0]), loss=float(loss), **cuda_peak(device))
+            print(json.dumps(dict(event="cuda_preflight_passed", **preflight)), flush=True)
+        out.mkdir(parents=True, exist_ok=False)
+        optimizer = torch.optim.AdamW(parameters, lr=SETTINGS["lr"], weight_decay=SETTINGS["weight_decay"])
         parent_metrics = metrics()
+        print(json.dumps(dict(event="parent_metrics", metrics=parent_metrics)), flush=True)
         trials = []
         for epoch in range(1, SETTINGS["epochs"]+1):
+            if on_cuda:
+                torch.cuda.reset_peak_memory_stats(device)
             # Frozen trunk stays in eval mode; gradients still reach value_head.
             model.eval()
             losses = []
             for batch in batches(ai["train"], human["train"], rng):
                 optimizer.zero_grad(set_to_none=True)
-                loss = training_loss(model, batch, band_weights, rates, eggs)
-                if not torch.isfinite(loss):
-                    raise ValueError("Non-finite A15 loss")
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(parameters, SETTINGS["gradient_clip"], error_if_nonfinite=True)
+                loss = backward_batch(model, batch, band_weights, rates, eggs, parameters)
                 optimizer.step()
-                losses.append(float(loss.detach()))
-            audit_frozen(model.state_dict(), parent["model_state_dict"])
+                losses.append(float(loss))
+            if on_cuda:
+                checkpoint_model.load_state_dict(model.state_dict())
+            snapshot = checkpoint_model.state_dict()
+            audit_frozen(snapshot, parent["model_state_dict"])
             report = metrics()
             filename = f"epoch-{epoch}.pth"
             trial = dict(epoch=epoch, average_loss=statistics.mean(losses), steps=len(losses),
                          file=filename, metrics=report, offline_gate_passed=offline_gate(parent_metrics, report))
+            if on_cuda:
+                trial["cuda_memory"] = cuda_peak(device)
             new_metadata = copy.deepcopy(metadata)
             new_metadata["finetune"] = dict(schema=SCHEMA, settings=SETTINGS, epoch=epoch,
-                parent_sha256=PARENT_SHA, datasets=fingerprints, promotable=False)
+                parent_sha256=PARENT_SHA, datasets=fingerprints, runtime=runtime, promotable=False)
             checkpoint = out / filename
-            save_checkpoint(checkpoint, model, architecture, vocabulary, encoder, new_metadata)
+            save_checkpoint(checkpoint, checkpoint_model, architecture, vocabulary, encoder, new_metadata)
             restored, _, _ = load_checkpoint(checkpoint, map_location="cpu")
             if not all(torch.equal(value, restored["model_state_dict"][name])
-                       for name, value in model.state_dict().items()):
+                       for name, value in snapshot.items()):
                 raise ValueError("A15 checkpoint changed during round trip")
             trials.append({**trial, "checkpoint_sha256": file_sha256(checkpoint)})
             write_json(out / f"epoch-{epoch}.json", trials[-1])
@@ -293,9 +376,11 @@ def train_pilot(ai_dir, human_dir, parent_path, out):
             raise ValueError("A15 dataset changed during training")
     # First select by the primary criterion, then enforce the independent guards.
     best = min(trials, key=lambda row: (row["metrics"]["reach34"], row["epoch"]))
-    result = dict(schema=SCHEMA, parent_sha256=PARENT_SHA, datasets=fingerprints, settings=SETTINGS,
+    result = dict(schema=SCHEMA, parent_sha256=PARENT_SHA, datasets=fingerprints, settings=SETTINGS, runtime=runtime,
                   parent_metrics=parent_metrics, trials=trials, selected=best if best["offline_gate_passed"] else None,
                   best_epoch=best["epoch"], evaluation_only=True)
+    if on_cuda:
+        result["cuda_preflight"] = preflight
     write_json(out / "offline-report.json", result)
     return result
 
@@ -309,12 +394,13 @@ def main(argv=None):
     p = subs.add_parser("train")
     for k in ("ai", "human", "parent", "out"):
         p.add_argument("--"+k, type=Path, required=True)
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args(argv)
     if args.cmd == "human":
         m = prepare_human(args.archive, args.out)
         print(json.dumps({k: m[k] for k in ("historical_coverage_passed", "seed_counts", "row_counts")}))
     else:
-        r = train_pilot(args.ai, args.human, args.parent, args.out)
+        r = train_pilot(args.ai, args.human, args.parent, args.out, device=args.device)
         print(json.dumps({"offline_gate_passed": r["selected"] is not None, "best_epoch": r["best_epoch"]}))
 
 

@@ -7,7 +7,7 @@ from colorama import Fore, Style
 
 from ..config import EVENT_DECISION_POLICY
 from ..event_pools import CHEST_CURSE_POOL, chest_relic_pool
-from ..event_rules import fight_event_choice_index
+from ..event_rules import structured_event_rule
 from ..models import ActionType, EventState, GameAction, GameState
 from ..run_log import log_event
 from .event_expectimax import decide_event, event_state_payload, generated_card_choice, relic_state_payload
@@ -695,13 +695,14 @@ class DecisionMixin:
             self._log_event_fallback(state, "unknown_semantics")
             return None
 
-        action_index = fight_event_choice_index(state)
-        if action_index is not None:
+        rule = structured_event_rule(state)
+        if rule is not None:
+            action_index, policy = rule
             self._remember_event_followup(state, action_index)
             log_event(
                 event="event_decided", event_id=event.id, phase=event.phase,
                 decision_kind=event.decision_kind, floor=state.floor,
-                choice_index=action_index, policy="combat_hp_threshold",
+                choice_index=action_index, policy=policy,
             )
             return GameAction(type=ActionType.CHOOSE, choice_index=action_index)
 

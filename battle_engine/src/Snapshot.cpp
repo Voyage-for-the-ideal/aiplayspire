@@ -11,6 +11,7 @@
 #include "sim/search/BattleScumSearcher2.h"
 #include "combat/MonsterSpawnObserver.h"
 #include <chrono>
+#include <optional>
 #include <set>
 
 using namespace sts;
@@ -447,6 +448,11 @@ Json gamblerGuardKey(const Imported &imported) {
             key.push_back(Json::array({"headbutt-kunai-v1",1}));
         if(b.headbuttTail!=BattleContext::HeadbuttTail::NONE)
             key.push_back(Json::array({"headbutt-monster-tail-v1",int(b.headbuttTail),imported.monsterMap.at(b.curCardQueueItem.target)}));
+        if(b.headbuttGremlinHorn) {
+            const int slot=imported.headbuttDefeatedTarget>=0?imported.headbuttDefeatedTarget:
+                imported.monsterMap.at(b.curCardQueueItem.target);
+            key.push_back(Json::array({"headbutt-gremlin-horn-v1",slot,1,1}));
+        }
         if(!b.cardQueue.isEmpty()) {
             const auto q=b.cardQueue.orderedItems().front();
             require(b.cardQueue.size==1 && q.purgeOnUse && q.autoplay && q.ignoreEnergyTotal && !q.randomTarget &&
@@ -734,6 +740,9 @@ Imported importSnapshot(const Json &s) {
     auto &bc=result.battle;
     if(headless)bc.player.orangePelletsCardTypesPlayed=orangeBits;
     if(headless) {
+        // Prismatic Shard gives non-Defect characters orb slots and history.
+        bc.player.lightningChanneled=lightning;
+        bc.player.frostChanneled=frost;
         for(const auto &relic:p.at("relics")) if(relic.at("relic_id")=="Pen Nib") {
             const auto &counter=relic.at("counter");
             require(counter.is_number_integer() && counter.get<int>()>=0 && counter.get<int>()<=9,"invalid_pen_nib_counter");
@@ -871,7 +880,21 @@ Imported importSnapshot(const Json &s) {
     }
     if (headless) {
         size_t i=0;
+        bool sawTongs=false;
+        std::size_t skillRelicCount=0;
+        for(const auto &relic:p.at("relics")) {
+            const auto &id=relic.at("relic_id");
+            const auto kind=id=="InkBottle"?R::INK_BOTTLE:id=="Letter Opener"?R::LETTER_OPENER:
+                            id=="OrangePellets"?R::ORANGE_PELLETS:R::INVALID;
+            if(kind!=R::INVALID) {
+                require(skillRelicCount<bc.headlessSkillRelics.size(),"duplicate_skill_relic");
+                bc.headlessSkillRelics[skillRelicCount++]=kind;
+            }
+        }
         for (const auto &relic:p.at("relics")) {
+            if(relic.at("relic_id")=="WarpedTongs")sawTongs=true;
+            if(relic.at("relic_id")=="Pocketwatch" && sawTongs)
+                bc.miscBits.set(BattleContext::TONGS_BEFORE_POCKETWATCH);
             const auto &id=relic.at("relic_id");
             for (const auto kind:{R::SUNDIAL,R::MELANGE,R::THE_ABACUS}) {
                 if (id!=relicIds[static_cast<int>(kind)]) continue;
@@ -1099,6 +1122,46 @@ Json Session::search(const Json &request) {
     }
     require(cache.offset<cache.path.size(),"search_no_action");
     auto action=cache.path[cache.offset];require(action.isValidAction(bc),"invalid_search_action");
+    std::optional<Imported> landing;
+    if(headless && request.value("operation",std::string("search"))=="search" && segment==1) {
+        auto probe=[&](const search::Action &candidate) -> std::optional<Imported> {
+            Imported trial=imported;
+            try {
+                executeImported(trial,candidate);
+                if(trial.battle.inputState==InputState::CARD_SELECT) {
+                    gamblerSelection(trial.battle,currentIds,trial.monsterMap,trial.headbuttDefeatedTarget);
+                    gamblerGuardKey(trial);
+                }
+                return trial;
+            } catch(const Unsupported &error) {
+                // Skip only a known, speculative continuation mismatch. A
+                // corrupt import or a bad explicit prediction still fails.
+                const std::string reason=error.what();
+                if(reason!="headbutt_unsupported_replay_queue" && reason!="fetch_autoplay_queued_item")throw;
+                return std::nullopt;
+            }
+        };
+        landing=probe(action);
+        if(!landing) {
+            search::ActionEnumerationOptions options;
+            options.allowRootPotions=true;
+            std::vector<search::Action> candidates;
+            search::enumerateActions(bc,options,true,candidates);
+            int best=0;
+            for(const auto &candidate:candidates) {
+                if(candidate.getActionType()==search::ActionType::POTION && candidate.getTargetIdx()>5)continue;
+                auto trial=probe(candidate);
+                if(!trial || trial->battle.undefinedBehaviorEvoked ||
+                   (trial->battle.outcome==Outcome::UNDECIDED && decisionScreen(trial->battle)=="UNSUPPORTED"))continue;
+                int score=evaluate(bc,trial->battle).total();
+                if(!landing || score>best) {
+                    action=candidate;best=score;landing=std::move(trial);
+                }
+            }
+            require(landing.has_value(),"search_no_supported_boundary");
+            cache.path={action};cache.offset=0;hit=false;stop="SUPPORTED_BOUNDARY_FALLBACK";
+        }
+    }
     Json cmd;
     switch(action.getActionType()) {
     case search::ActionType::CARD: {
@@ -1155,7 +1218,8 @@ Json Session::search(const Json &request) {
             };
     const auto firstPhase=segment>1?phase(bc):Json();
     const int beforeTurn=bc.turn;
-    executeImported(imported,action);
+    if(landing)imported=std::move(*landing);
+    else executeImported(imported,action);
     ++cache.offset;
     require(!bc.undefinedBehaviorEvoked,"engine_undefined_behavior");
     bool normal=bc.inputState==InputState::PLAYER_NORMAL && bc.outcome==Outcome::UNDECIDED;
@@ -1251,6 +1315,26 @@ Json Session::search(const Json &request) {
             Json offers=Json::array();for(auto c:bc.cardSelectInfo.discovery_Cards())offers.push_back(getCardStringId(c));
             response["expected_discovery"]={{"offers",offers},{"copies",bc.cardSelectInfo.data0}};
         }
+        if(bc.inputState==InputState::CARD_SELECT && select.cardSelectTask==CardSelectTask::MEDITATE) {
+            const auto &source=bc.curCardQueueItem.card;
+            const auto found=currentIds.find(source.uniqueId);
+            if(source.id==CardId::MEDITATE && found!=currentIds.end())
+                response["expected_meditate"]={{"uuid",found->second},{"count",select.pickCount}};
+        }
+        if(omniscienceChoice && bc.inputState==InputState::CARD_SELECT && select.cardSelectTask==CardSelectTask::DISCARD
+                && bc.curCardQueueItem.card.id==CardId::SURVIVOR && select.pickCount==1) {
+            const auto source=currentIds.find(bc.curCardQueueItem.card.uniqueId);
+            if(source!=currentIds.end()) {
+                Json options=Json::array();
+                for(const auto &card:select.options) {
+                    const auto found=currentIds.find(card.uniqueId);
+                    options.push_back({{"id",getCardStringId(card.id)},{"upgrades",card.getUpgradeCount()},
+                        {"uuid",found==currentIds.end()?Json():found->second}});
+                }
+                response["expected_menu_picker"]={{"kind","hand"},{"purpose","discard"},{"count",1},
+                    {"source_uuid",source->second},{"options",options}};
+            }
+        }
         response["expected_native_key"]=normal?stateKey(bc,&imported.monsterMap):Json();
         response["expected_exact_rng"]=exactRngView(bc);
         response["expected_selection"]=gamblerSelection(bc,currentIds,imported.monsterMap,imported.headbuttDefeatedTarget);
@@ -1258,8 +1342,15 @@ Json Session::search(const Json &request) {
         response["expected_card_uuids"]=gamblerCardUuids(bc,currentIds);
         if(bc.outcome!=Outcome::UNDECIDED) {
             response["terminal_prediction"]=bc.outcome==Outcome::PLAYER_VICTORY?"victory":"defeat";
-            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.masterDeckKnown)
-                response["expected_master_deck"]=cards(bc.masterDeck);
+            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.player.hasStatus<PS::SELF_REPAIR>())
+                response["expected_self_repair"]=bc.player.getStatus<PS::SELF_REPAIR>();
+            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.masterDeckKnown) {
+                auto deck=cards(bc.masterDeck);
+                for(std::size_t i=0;i<bc.masterDeck.size();++i)
+                    if(bc.masterDeck[i].id==CardId::RITUAL_DAGGER)
+                        deck[i]["misc"]=bc.masterDeck[i].specialData;
+                response["expected_master_deck"]=std::move(deck);
+            }
             response["expected_after"]=projection(imported);
             response["expected_screen"]=bc.outcome==Outcome::PLAYER_VICTORY?"COMBAT_REWARD":"GAME_OVER";
         }

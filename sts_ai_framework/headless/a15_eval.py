@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-import gzip
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ import sys
 import uuid
 
 from selectcard.src.a15_data import PARENT_SHA, SCHEMA, evaluation_schedule, read_json
+from .collection import iter_episode_records
 from . import agent
 from .a15_collect import available, forbid_other_batches
 from .batch import lane_lock
@@ -91,15 +92,14 @@ def audit_attempt(arm_root, arm, result, case, checkpoint, worker):
             result["sha256"], result["status"], result["final_chain"]):
         raise ValueError("A15 replay does not match result")
     start = prev = action = None
-    with gzip.open(path, "rt", encoding="utf-8") as stream:
-        h = json.loads(next(stream))["record"]
+    with closing(iter_episode_records(path)) as stream:
+        h = next(stream)
         p = h["policy"]
         if (h["role"], h["seed"], p["ascension"], p["value_rule"], p["combat_search_settings"],
                 p["model_sha256"], p["attempt_id"]) != (case["role"], case["seed"], 15, "legacy",
                 SEARCH, checkpoint["sha256"], result["attempt_id"]):
             raise ValueError(f"A15 {arm} episode header differs from frozen pair")
-        for line in stream:
-            e = json.loads(line)["record"]
+        for e in stream:
             if e["type"] == "transition":
                 action = e
             elif e["type"] == "observation":

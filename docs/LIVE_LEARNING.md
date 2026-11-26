@@ -108,7 +108,7 @@ Headless 的 `PYTHONPATH=<runtime>/repo`、`PYTHONDONTWRITEBYTECODE=1` 和三个
 该实验版先独立回放，再只收普通／精英战后实际拿牌、跳过和歌唱碗；记录的公开后状态须与线上假想状态一致。
 删失样本的 `terminal_floor` 是已知进展下界，不是终局；`terminal_known=false` 屏蔽真实终局和碎心监督。
 
-### 本地 CPU 微调
+### 本地微调
 
 只复制服务器导出的 `dataset/`（Parquet、清单、覆盖报告），保留其文件名和指纹。
 在仓库根、`spire` 环境运行，用新路径保存历史数据和训练结果：
@@ -121,11 +121,22 @@ python -m selectcard.src.a15_finetune human --archive "$repo/selectcard/STS Data
 python -m selectcard.src.a15_finetune train --ai "$repo/debug/a15-ai" --human "$repo/debug/a15-human" --parent "$parent" --out "$repo/debug/a15-trials"
 ```
 
+默认使用 CPU。已验证 CUDA 可用的 PyTorch 环境可给 `train` 加 `--device cuda`，仍用 FP32 和 batch 64。
+CUDA 路径先用实际父模型检查一个完整 batch 的前向和反向（不更新参数），再开始训练；
+显存不足时记录峰值后退出，不回退到 CPU。导出的 checkpoint 仍可在 CPU 上加载。
+
 以 `coverage.json` 统计独立种子：每职业训练侧至少 20 个 `reach34` 正例和 15 个二幕 Boss 败局，
 验证侧各至少 5 个二幕正、负例且各有 17–32 层选牌状态。若覆盖不足，保留数据和报告；
 训练入口要求四职业全部达标。混入 25% 独立历史人类样本，父模型词表、归一化、进阶权重和损失配置不变，
 仅更新价值头三轮。离线 `reach34` 以种子再以职业等权汇总。只有原定离线门槛全部通过时，
 `offline-report.json` 才有 `selected`，其 SHA-256 绑定唯一可入实战评估的候选。
+
+### 轨迹历史编码
+
+新采集在头记录声明 `combat-history-prefix-v1`。连续观察中，累计出牌历史和对应的 UUID 列表只保存追加部分；
+遇到历史重写时保存完整字段，每 64 个观察序号强制保存完整检查点。哈希链仍按磁盘记录校验，
+`iter_episode_records` 还原原始逻辑帧；旧轨迹没有编码声明，继续按完整帧读取。独立回放仍核对动作与结果，
+512 MiB 上限、已校验前缀及删失口径不变。
 
 ### 实战评估
 

@@ -250,12 +250,13 @@ def _skill_selection_queue(player, card, exhaust=False):
             append('SelectionAfterImageActionState',amount=_int(power['amount'],'After Image block',1))
         elif power_id=='Panache' and power['amount']==5:
             append('SelectionPanacheActionState',amount=_int(power['_private']['PanachePower.damage'],'Panache damage',1))
-    if any(row['relic_id']=='InkBottle' and row['counter']==0 for row in player['relics']):
-        append('SelectionDrawActionState',kind='ink_bottle',amount=1)
-    if _orange_pellets_triggered(player):
-        append('SelectionOrangePelletsActionState')
-    if any(row['relic_id']=='Letter Opener' and row['counter']==0 for row in player['relics']):
-        append('SelectionLetterOpenerActionState',amount=5)
+    for row in player['relics']:
+        if row['relic_id']=='InkBottle' and row['counter']==0:
+            append('SelectionDrawActionState',kind='ink_bottle',amount=1)
+        elif row['relic_id']=='OrangePellets' and _orange_pellets_triggered(player):
+            append('SelectionOrangePelletsActionState')
+        elif row['relic_id']=='Letter Opener' and row['counter']==0:
+            append('SelectionLetterOpenerActionState',amount=5)
     append('UseCardActionState',card=card,targetIndex=-2,exhaustCard=exhaust,returnToHand=False,reboundCard=False)
     powers={power['power_id']:power['amount'] for power in player['creature']['powers']}
     if card.get('block',0)>0 and 'NoBlockPower' not in powers and powers.get('Juggernaut',0)>0:
@@ -342,6 +343,10 @@ def _headbutt_evidence(snapshot):
     if powers.get('Pen Nib')==1:expected.add('remove:Pen Nib')
     rage=powers.get('Rage',0)
     if rage:_int(rage,'Rage block',1);expected.add('rage')
+    panache=next((pw for pw in p['creature']['powers'] if pw['power_id']=='Panache' and pw['amount']==5),None)
+    if panache:
+        panache_damage=_int(panache.get('_private',{}).get('PanachePower.damage'),'Panache damage',1)
+        expected.add('panache')
     relics={row['relic_id']:row for row in p['relics']}
     for relic,key in (('Kunai','kunai'),('Shuriken','shuriken'),('InkBottle','ink'),
                       ('Nunchaku','nunchaku'),('Ornamental Fan','fan')):
@@ -362,6 +367,8 @@ def _headbutt_evidence(snapshot):
             key='kunai' if 'Kunai' in kind else 'shuriken';valid=state=={'owner_index':-1,'amount':1}
         elif kind=='savestate.actions.SelectionDrawActionState':
             key='ink';valid=state=={'kind':'ink_bottle','amount':1}
+        elif kind=='savestate.actions.SelectionPanacheActionState':
+            key='panache';valid=panache is not None and state=={'amount':panache_damage}
         elif kind=='savestate.actions.SelectionOrangePelletsActionState':
             key='pellets';valid=state=={}
         elif kind=='savestate.actions.HeadbuttNunchakuActionState':
@@ -397,9 +404,10 @@ def _headbutt_evidence(snapshot):
         raise HeadlessContractError('Invalid Headbutt limbo state')
     if len(queue)==2:
         tail=queue[1];facts=tail.get('state',{});m=snapshot['cur_map_node_state']['monster_data'][target]
-        powers={pw['power_id']:pw['amount'] for pw in m['creature']['powers']}
+        creature=m['creature']
+        powers={pw['power_id']:pw['amount'] for pw in creature['powers']}
         if (tail.get('state_class')!='savestate.actions.HeadbuttMonsterTailState' or type(facts.get('owner_index')) is not int
-                or facts['owner_index']!=target or not (
+                or facts['owner_index']!=target or set(facts)!={'owner_index','kind'} or not (
                     facts.get('kind')=='plated_armor_minus_one' and powers.get('Plated Armor',0)>0
                     or facts.get('kind')=='flight_minus_one' and m['creature']['id']=='Byrd' and powers.get('Flight',0)>0
                     or facts.get('kind')=='malleable_block' and powers.get('Malleable',0)>3
@@ -409,7 +417,17 @@ def _headbutt_evidence(snapshot):
                     and 'Mode Shift' in powers and powers['Mode Shift']<=0 and m['_private'].get('TheGuardian.closeUpTriggered') is True
                     or facts.get('kind')=='darkling_repeat_regrow' and m['creature']['id']=='Darkling'
                     and m['creature']['current_health']<=0 and m['creature'].get('half_dead') is True
-                    and m.get('next_move')==4 and m.get('intent_name')=='UNKNOWN')):
+                    and m.get('next_move')==4 and m.get('intent_name')=='UNKNOWN'
+                    or facts.get('kind')=='curl_up' and creature['id'] in ('FuzzyLouseDefensive','FuzzyLouseNormal')
+                    and creature['current_health']>0 and powers.get('Curl Up',0)>0
+                    and any(pw['power_id']=='Curl Up' and pw.get('_private',{}).get('CurlUpPower.triggered') is True
+                            for pw in creature['powers'])
+                    or facts.get('kind')=='lagavulin_wake' and creature['id']=='Lagavulin'
+                    and creature['current_health']>0 and m.get('next_move')==4 and m.get('intent_name')=='STUN'
+                    and m['_private'].get('Lagavulin.isOutTriggered') is True and m['_private'].get('Lagavulin.isOut') is False
+                    or facts.get('kind')=='gremlin_horn' and 'Gremlin Horn' in relics and not copies and not card['purge_on_use']
+                    and creature['current_health']==0 and creature.get('is_dying') is True and creature.get('half_dead') is False
+                    and any(row['creature']['current_health']>0 for row in snapshot['cur_map_node_state']['monster_data']))):
             raise HeadlessContractError('Invalid pending Headbutt monster effect')
     options=[c['uuid'] for c in p['discard_pile']]
     matches=[(pile,c) for pile in ('hand','draw_pile','discard_pile','exhaust_pile') for c in p[pile] if c['uuid']==card['uuid']]
@@ -577,6 +595,11 @@ def _private_invariants(snapshot):
                     del values[name]; continue  # Exact per-action progression is checked separately below.
                 if field in ("isOut", "isOutTriggered"):
                     expected = row["next_move"] != 5
+                    if field=="isOut" and snapshot.get("screen_name")=="GRID":
+                        queue=snapshot.get("grid_card_select_screen_state",{}).get("action_queue",[])
+                        if any(q.get("state")=={"owner_index":owner_slot,"kind":"lagavulin_wake"} and
+                               q.get("state_class")=="savestate.actions.HeadbuttMonsterTailState" for q in queue):
+                            expected=False
                     if values[name] is not expected: raise HeadlessContractError("Lagavulin wake flag conflicts with current move")
                     del values[name]; continue  # Current move and ASLEEP power are in the native state key.
             if key.startswith("monster:") and key.endswith(":Cultist") and name in {"Cultist.saidPower", "Cultist.talky"}:
@@ -588,9 +611,13 @@ def _private_invariants(snapshot):
                 # A multi-hit can trigger the latch, then kill its owner before
                 # the queued RemoveSpecificPowerAction executes. The dead
                 # monster cannot use that latch again; an alive triggered owner
-                # still represents an unsupported in-flight state.
-                if values[name] and (owner_hp is None or owner_hp > 0):
-                    raise HeadlessContractError("Live monster has triggered Curl Up latch")
+                # must be bound to the exact Headbutt owner and continuation.
+                tail=snapshot.get('grid_card_select_screen_state',{}).get('action_queue',[])
+                pending=(snapshot.get('screen_name')=='GRID' and owner_slot is not None and len(tail)>=2
+                         and tail[-1]=={'state_class':'savestate.actions.HeadbuttMonsterTailState',
+                                        'state':{'kind':'curl_up','owner_index':owner_slot}})
+                if (owner_hp is None or owner_hp>0) and values[name] is not pending:
+                    raise HeadlessContractError("Live monster Curl Up latch conflicts with Headbutt continuation")
                 del values[name]; continue  # Power presence/amount and owner HP are in the native key.
             if row.get("power_id") == "Ritual":
                 if field == "onPlayer" and values[name] == key.startswith("player-power:"):
@@ -619,7 +646,8 @@ def _private_invariants(snapshot):
             position=f"slot{i}"  # Escaping animates draw_x; unchanged source slot and identity are bound by the native key.
         add(f'monster:{position}:{m["creature"]["id"]}', m,owner_slot=i)
         for power in m["creature"]["powers"]:
-            add(f'monster-power:{position}:' + power["power_id"], power, owner_hp=m['creature']['current_health'])
+            add(f'monster-power:{position}:' + power["power_id"], power,
+                owner_hp=m['creature']['current_health'],owner_slot=i)
     return out
 
 
@@ -889,13 +917,15 @@ class HeadlessCombatBridge:
         if is_native_combat_selection(raw) or response.get('expected_selection') is not None or _liquid_potion(frame.snapshot,command):
             uuids=response.get('expected_card_uuids')
             if not isinstance(uuids,dict) or set(uuids)!={'hand','draw_pile','discard_pile','exhaust_pile'}:
-                raise HeadlessContractError('Gambler prediction needs exact card UUIDs')
-            opens_menu=_omniscience_scry_source(raw,command,response) is not None
+                raise HeadlessContractError('Native selection prediction needs exact card UUIDs')
+            opens_menu=(_omniscience_scry_source(raw,command,response) is not None
+                        or _omniscience_discard_source(raw,command,response) is not None
+                        or _omniscience_meditate_source(raw,command,response) is not None)
             if response.get('expected_screen') in ('HAND_SELECT','GRID') and not opens_menu and not isinstance(response.get('expected_selection'),dict):
-                raise HeadlessContractError('Gambler prediction needs selection evidence')
+                raise HeadlessContractError('Native selection prediction needs selection evidence')
             guard=response.get('expected_selection_native_key')
             if response.get('expected_screen') in ('HAND_SELECT','GRID') and not opens_menu and (not isinstance(guard,list) or not guard):
-                raise HeadlessContractError('Gambler prediction needs full native guard key')
+                raise HeadlessContractError('Native selection prediction needs full native guard key')
         prediction = copy.deepcopy(response)
         prediction["source_private_invariants"] = _private_invariants(frame.snapshot)
         return CombatPlan(frame, api, _json(command), _json(prediction))
@@ -982,14 +1012,30 @@ def _omniscience_scry_source(raw, command, predicted):
     options=raw['cardSelection']['options']
     idx=command['card_index']
     scry_limits={'CutThroughFate':(2,1),'ThirdEye':(3,2),'JustLucky':(1,1)}
-    if 0<=idx<len(options) and options[idx]['id'] in scry_limits:
+    if 0<=idx<len(options):
         card=options[idx]
         player=raw['player']
-        base,increment=scry_limits[card['id']]
-        limit=base+increment*card['timesUpgraded']+2*any(r['id']=='GoldenEye' for r in player['relics'])
+        relics={r['id'] for r in player['relics']}
+        if card['id'] in scry_limits:
+            base,increment=scry_limits[card['id']]
+            limit=base+increment*card['timesUpgraded']
+        elif card['id']=='Insight' and 'Melange' in relics:
+            old=raw['combat_receipt']['rng']['streams']['shuffle']
+            new=predicted['expected_exact_rng']['shuffle']
+            if new['counter']<=old['counter']:return None
+            limit=3
+        else:
+            queue=raw.get('combat',{}).get('snapshot',{}).get('grid_card_select_screen_state',{}).get('card_queue_state',[])
+            queued=next((q['card'] for q in queue if q['card']['card_id'] in scry_limits),None)
+            if queued is None:return None
+            base,increment=scry_limits[queued['card_id']]
+            limit=base+increment*queued['times_upgraded']
+        limit+=2*('GoldenEye' in relics)
         count=target.get('count');specs=target.get('options')
+        draw=predicted.get('expected_after',{}).get('draw_pile')
         known={c['uuid']:(c['id'],c['timesUpgraded']) for pile in ('hand','drawPile','discardPile','exhaustPile') for c in player[pile]}
-        if (type(count) is int and 1<=count<=limit and isinstance(specs,list) and len(specs)==count
+        if (type(count) is int and 1<=count<=limit and isinstance(specs,list)
+                and len(specs)==(min(count,len(draw)) if draw is not None else count)
                 and all(set(spec)=={'id','upgrades','uuid'} and known.get(spec['uuid'])==(spec['id'],spec['upgrades']) for spec in specs)):
             return card['uuid']
     return None
@@ -1004,7 +1050,35 @@ def _omniscience_scry_play(snapshot, source, played_uuid):
     return isinstance(played_uuid,str) and played_uuid not in _known_combat_uuids(snapshot)
 
 
+def _omniscience_discard_source(raw,command,predicted):
+    target=predicted.get('expected_menu_picker')
+    if (raw.get('interaction',{}).get('selection',{}).get('purpose')!='omniscience'
+            or command['type']!='GRID_SELECT' or predicted.get('expected_screen')!='HAND_SELECT'
+            or not isinstance(target,dict) or (target.get('kind'),target.get('purpose'),target.get('count'))!=('hand','discard',1)):
+        return None
+    options=raw['cardSelection']['options'];idx=command['card_index']
+    if not 0<=idx<len(options):return None
+    picked=options[idx]
+    if picked['id']=='Survivor' and target.get('source_uuid')==picked['uuid']:
+        return picked['uuid']
+    return None
+
+
+def _omniscience_meditate_source(raw,command,predicted):
+    target=predicted.get('expected_meditate')
+    if (raw.get('interaction',{}).get('selection',{}).get('purpose')!='omniscience'
+            or command['type']!='GRID_SELECT' or predicted.get('expected_screen')!='GRID' or not isinstance(target,dict)):
+        return None
+    options=raw['cardSelection']['options'];idx=command['card_index']
+    if 0<=idx<len(options):
+        card=options[idx]
+        if card['id']=='Meditate' and target=={'uuid':card['uuid'],'count':1+int(card['timesUpgraded']>0)}:
+            return card
+    return None
+
+
 def _omniscience_victory(before, after, command, predicted, sequence):
+    from .event_receipts import _victory_hp
     # Rewards clear combat history. Bind the grid request to the chosen card
     # before cleanup and check the surviving deck, player and combat RNG.
     if (before.get('interaction',{}).get('selection',{}).get('purpose')!='omniscience'
@@ -1030,7 +1104,7 @@ def _omniscience_victory(before, after, command, predicted, sequence):
             or len(expected_deck)!=len(decks[0])
             or sum(c['timesUpgraded']!=d['timesUpgraded'] for c,d in zip(*decks))!=expected_upgrades
             or not lesson and (decks[0]!=decks[1] or player['gold']!=previous['gold'])
-            or (player['hp'],player['maxHp'])!=(forecast['hp'],forecast['max_hp'])
+            or (player['hp'],player['maxHp'])!=(_victory_hp(previous['relics'],forecast),forecast['max_hp'])
             or [p['id'] for p in player['potions']]!=forecast['potions']):return False
     actual=after['combat_receipt']['rng']['streams']
     exact=predicted['expected_exact_rng']
@@ -1054,9 +1128,12 @@ def _menu_picker_match(plan, raw, predicted):
     """Bind a menu-routed picker to its predicted options and stable public state."""
     target=predicted['expected_menu_picker']; view=raw.get('cardSelection',{})
     controls=raw.get('interaction',{}).get('selection',{})
+    discard=(target['kind'],target['purpose'])==('hand','discard')
+    uses_confirm=not discard
     if (any(controls.get(k)!=target[k] for k in ('kind','purpose','count'))
-            or controls.get('locked') is not False or controls.get('can_confirm') is not True
-            or controls.get('can_pick_zero') is not True or controls.get('any_number') is not True
+            or controls.get('locked') is not False or controls.get('can_confirm') is not uses_confirm
+            or controls.get('can_pick_zero') is not uses_confirm or controls.get('any_number') is not uses_confirm
+            or discard and controls.get('auto_confirm') is not True
             or view.get('kind')!=target['kind'] or view.get('selected')!=[]):return False
     p=raw['player'];forecast=predicted['expected_after']
     if (raw['combat_receipt']['turn']!=forecast['turn']
@@ -1127,17 +1204,32 @@ def _scry_picker_match(plan, raw, predicted):
 
 
 def _meditate_picker_match(plan, after, original, raw, command, predicted):
-    if command['type']!='CARD':return False
-    index=command['card_index']
-    source=plan.before.snapshot['player_state']['hand'][index]
-    card=original['player']['hand'][index]
-    if (source['card_id'],source['uuid'])!=('Meditate',card['uuid']) or card['id']!='Meditate':return False
+    method=command['type']
+    if method=='CARD':
+        index=command['card_index']
+        source=plan.before.snapshot['player_state']['hand'][index]
+        card=original['player']['hand'][index]
+        if (source['card_id'],source['uuid'])!=('Meditate',card['uuid']) or card['id']!='Meditate':return False
+        driver_args=('playCard',[index,command['monster_index']],source['uuid'])
+    elif method=='GRID_SELECT':
+        card=_omniscience_meditate_source(original,command,predicted)
+        if card is None:return False
+        driver_args=('chooseGridCard',[command['card_index']],card['uuid'])
+    elif method=='END':
+        evidence=predicted.get('expected_meditate')
+        if not isinstance(evidence,dict) or not any(p['id']=='Mayhem' and p['amount']>0 for p in original['player']['powers']):
+            return False
+        card=next((c for k in ('drawPile','discardPile') for c in original['player'][k]
+                   if c['uuid']==evidence.get('uuid') and c['id']=='Meditate'),None)
+        if card is None:return False
+        driver_args=('endTurn',[],None)
+    else:return False
     receipt=raw['combat_receipt']
     previous=original['combat_receipt']
     driver=raw['driver_receipt']
-    if (driver.get('method'),driver.get('sequence'),driver.get('args'),driver.get('card_uuid'))!=(
-            'playCard',after.sequence,[index,command['monster_index']],source['uuid']):return False
-    if (receipt['played_card_uuids']!=previous['played_card_uuids']+[source['uuid']]
+    if ((driver.get('method'),driver.get('args'),driver.get('card_uuid'))!=driver_args
+            or driver.get('sequence')!=after.sequence):return False
+    if (receipt['played_card_uuids']!=previous['played_card_uuids']+[card['uuid']]
             or receipt['room_class']!=previous['room_class'] or receipt['battle_over'] is not False):return False
     count=1+int(card['timesUpgraded']>0)
     controls=raw['interaction']['selection'];view=raw['cardSelection']
@@ -1162,11 +1254,24 @@ def verify_combat_effect(plan, after, fingerprint):
     if after.snapshot is None:
         original=json.loads(plan.before.raw_json)
         command=json.loads(plan.command_json)
-        source=_omniscience_scry_source(original,command,predicted)
+        discard_source=_omniscience_discard_source(original,command,predicted)
+        source=discard_source or _omniscience_scry_source(original,command,predicted)
+        meditate=_omniscience_meditate_source(original,command,predicted)
         raw = json.loads(after.raw_json); before = plan.before.state; state = after.state
-        if gambler and source is None and predicted.get('expected_screen')!='CARD_REWARD':
+        if gambler and source is None and meditate is None and predicted.get('expected_screen')!='CARD_REWARD':
             try:
-                if not _omniscience_victory(original,raw,command,predicted,after.sequence):return 'UNVERIFIED'
+                driver=raw.get('driver_receipt',{})
+                hand_victory=(is_single_hand(original) and command['type']=='HAND_SELECT_CONFIRM'
+                              and predicted.get('terminal_prediction')=='victory' and raw.get('phase')=='REWARD'
+                              and (driver.get('method'),driver.get('args'),driver.get('sequence'))
+                              ==('confirmHandSelect',[],after.sequence))
+                if hand_victory:
+                    from .event_receipts import _victory_hp
+                    forecast=predicted['expected_after']
+                    if (raw['player']['masterDeck']!=original['player']['masterDeck']
+                            or state.player.current_hp!=_victory_hp(original['player']['relics'],forecast)
+                            or state.player.max_hp!=forecast['max_hp']):return 'UNVERIFIED'
+                elif not _omniscience_victory(original,raw,command,predicted,after.sequence):return 'UNVERIFIED'
             except (KeyError,TypeError,ValueError):return 'UNVERIFIED'
         receipt = raw.get("combat_receipt", {})
         if (before.floor, before.act, before.character) != (state.floor, state.act, state.character): return "REJECTED"
@@ -1177,9 +1282,19 @@ def verify_combat_effect(plan, after, fingerprint):
                 previous=original['combat_receipt']
                 played=receipt.get('played_card_uuids')
                 driver=raw.get('driver_receipt',{});idx=command['card_index']
-                cause=(isinstance(played,list) and len(played)==len(previous['played_card_uuids'])+1
-                       and played[:-1]==previous['played_card_uuids']
-                       and _omniscience_scry_play(plan.before.snapshot,source,played[-1])
+                old=previous['played_card_uuids']
+                delta=played[len(old):] if isinstance(played,list) and played[:len(old)]==old else []
+                scry_delta=delta
+                if not discard_source:
+                    queue=plan.before.snapshot.get('grid_card_select_screen_state',{}).get('card_queue_state',[])
+                    for entry in queue:
+                        if len(scry_delta)<=1 or scry_delta[0]!=entry['card']['uuid']:break
+                        scry_delta=scry_delta[1:]
+                progression=(delta==[discard_source] if discard_source else
+                        (len(scry_delta)==1 and _omniscience_scry_play(plan.before.snapshot,source,scry_delta[0])
+                        or len(scry_delta)==2 and scry_delta[0]==source and scry_delta[1]!=source
+                        and _omniscience_scry_play(plan.before.snapshot,source,scry_delta[1])))
+                cause=(progression
                        and driver.get('method')=='chooseGridCard' and driver.get('args')==[idx]
                        and driver.get('card_uuid')==source and driver.get('sequence')==after.sequence
                        and receipt.get('room_class')==previous['room_class'] and receipt.get('battle_over') is False)

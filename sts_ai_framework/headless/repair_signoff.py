@@ -1,6 +1,5 @@
 """Independent original-case gate. A distinct, version-bound proof per diagnostic."""
 import argparse
-import gzip
 import hashlib
 import os
 import json
@@ -8,7 +7,7 @@ from pathlib import Path
 
 from battle_engine.worker import Worker
 from .agent import save_json
-from .collection import validate_episode
+from .collection import iter_episode_records, validate_episode
 from .live_confirmation import SeededMatcher, streams
 from .layout import runtime_files
 from .repair_ledger import digest, inventory, recorded
@@ -20,9 +19,7 @@ PICKERS={'REWARD','CARD_SELECT','CARD_PICK'}
 
 
 def rows(path):
-    with gzip.open(path,'rt',encoding='utf8') as stream:
-        for line in stream:
-            yield json.loads(line)['record']
+    yield from iter_episode_records(path)
 
 
 def require(ok, reason):

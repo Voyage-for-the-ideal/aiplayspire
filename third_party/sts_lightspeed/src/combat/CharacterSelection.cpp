@@ -23,6 +23,23 @@ bool sts::isCharacterSelection(CardSelectTask task) {
         || isHeadlessMultiHand(task) || isHeadlessFetchGrid(task) || task==CardSelectTask::LIQUID_MEMORIES_GRID || task==CardSelectTask::HEADBUTT_GRID;
 }
 
+bool sts::headlessSingleHandEligible(CardSelectTask task, const CardInstance &card) {
+    // Use the same predicate when opening the picker and when importing it.
+    switch (task) {
+        case CardSelectTask::ARMAMENTS_HAND:
+            return card.canUpgrade();
+        case CardSelectTask::DUAL_WIELD_HAND:
+            return card.getType()==CardType::ATTACK || card.getType()==CardType::POWER;
+        case CardSelectTask::TRUE_GRIT_HAND:
+        case CardSelectTask::BURNING_PACT_HAND:
+        case CardSelectTask::FORETHOUGHT_HAND:
+        case CardSelectTask::NIGHTMARE_HAND:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void sts::sortHeadlessSeekOptions(std::vector<CardInstance> &options) {
     auto rarity=[](CardId id) {
         // Java CardRarity ordinal, not the native enum ordinal.
@@ -85,9 +102,7 @@ void sts::openCharacterSelection(BattleContext &b,CardSelectTask task,int count)
     if(isHeadlessSingleHand(task)) {
         for(int i=0;i<b.cards.cardsInHand;i++) {
             const auto &c=b.cards.hand[i];
-            bool eligible=task==CardSelectTask::TRUE_GRIT_HAND || task==CardSelectTask::BURNING_PACT_HAND || task==CardSelectTask::FORETHOUGHT_HAND || task==CardSelectTask::NIGHTMARE_HAND || (task==CardSelectTask::ARMAMENTS_HAND?c.canUpgrade():
-                    c.getType()==CardType::ATTACK || c.getType()==CardType::POWER);
-            (eligible?info.options:info.hiddenHand).push_back(c);
+            (headlessSingleHandEligible(task,c)?info.options:info.hiddenHand).push_back(c);
         }
         info.explicitConfirm=true;info.data0=task==CardSelectTask::FORETHOUGHT_HAND?1:count;
         if(task!=CardSelectTask::FORETHOUGHT_HAND)count=1;

@@ -1,15 +1,24 @@
 import com.megacrit.cardcrawl.dungeons.AbstractDungeon;
 import com.megacrit.cardcrawl.actions.AbstractGameAction;
 import com.megacrit.cardcrawl.actions.GameActionManager;
+import com.megacrit.cardcrawl.actions.common.DamageAction;
+import com.megacrit.cardcrawl.actions.common.DamageAllEnemiesAction;
 import com.megacrit.cardcrawl.actions.common.DiscardAction;
 import com.megacrit.cardcrawl.actions.unique.RetainCardsAction;
 import com.megacrit.cardcrawl.actions.utility.ScryAction;
+import com.megacrit.cardcrawl.actions.watcher.MeditateAction;
 import com.megacrit.cardcrawl.cards.AbstractCard;
+import com.megacrit.cardcrawl.cards.DamageInfo;
+import com.megacrit.cardcrawl.characters.AbstractPlayer;
 import com.megacrit.cardcrawl.headless.GameKernel;
+import com.megacrit.cardcrawl.monsters.AbstractMonster;
+import com.megacrit.cardcrawl.powers.PanachePower;
+import com.megacrit.cardcrawl.rooms.AbstractRoom;
 import com.megacrit.cardcrawl.screens.GameOverScreen;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Isolated future driver: recognize the settled victory screen as a decision. */
 public class HeadlessFlowKernel extends GameKernel {
@@ -20,6 +29,8 @@ public class HeadlessFlowKernel extends GameKernel {
     private Map<String,Object> observedInsertion;
     private SelectionCommit pendingSelection;
     private Map<String,Object> observedSelection;
+    private MeditateWitness pendingMeditate;
+    private Map<String,Object> observedMeditate;
 
     private record DrawInsertion(com.megacrit.cardcrawl.actions.unique.CodexAction source,
             com.megacrit.cardcrawl.cards.AbstractCard offer, int index) {}
@@ -133,6 +144,129 @@ public class HeadlessFlowKernel extends GameKernel {
         var result=observedSelection;
         observedSelection=null;
         return result;
+    }
+
+    Map<String,Object> takeObservedMeditate() {
+        var result=observedMeditate;
+        observedMeditate=null;
+        return result;
+    }
+
+    private record MeditateTick(AbstractGameAction action,int hp,int block,int enemyHp,int enemyBlock,
+                               Set<AbstractGameAction> priorActions) {}
+
+    /** Read-only witness for a terminal reached while draining a real Meditate selection. */
+    private static final class MeditateWitness {
+        final MeditateAction action;
+        final AbstractPlayer player=AbstractDungeon.player;
+        final AbstractRoom room=AbstractDungeon.getCurrRoom();
+        final int turn=GameActionManager.turn;
+        final AbstractCard source=player.cardInUse;
+        final List<AbstractCard> selected, hand=List.copyOf(player.hand.group), discard=List.copyOf(player.discardPile.group);
+        final AbstractMonster enemy;
+        final int slot;
+        final AbstractGameAction panache;
+        AbstractGameAction retaliation;
+        Map<String,Object> movement, kill, blockedAttack;
+        MeditateWitness(MeditateAction action,List<AbstractCard> selected,AbstractMonster enemy) {
+            this.action=action;this.selected=selected;this.enemy=enemy;
+            slot=room.monsters.monsters.indexOf(enemy);
+            var power=player.getPower("Panache");
+            var matches=AbstractDungeon.actionManager.actions.stream()
+                .filter(a->power instanceof PanachePower && power.amount==5 && a instanceof DamageAllEnemiesAction
+                    && a.source==player && a.target==null && !a.isDone && a.damageType==DamageInfo.DamageType.THORNS
+                    && field(a,"attackEffect")==AbstractGameAction.AttackEffect.SLASH_DIAGONAL
+                    && Boolean.TRUE.equals(field(a,"firstFrame")) && Boolean.FALSE.equals(field(a,"utilizeBaseDamage"))
+                    && field(a,"damage") instanceof int[] damage && damage.length==room.monsters.monsters.size()
+                    && java.util.Arrays.stream(damage).allMatch(n->n==(Integer)field(power,"damage"))).toList();
+            panache=matches.size()==1?matches.get(0):null;
+        }
+        private static List<String> ids(List<AbstractCard> cards) {
+            return cards.stream().map(c->c.uuid.toString()).toList();
+        }
+        MeditateTick beforeFrame() {
+            if(kill!=null || AbstractDungeon.getCurrRoom()!=room || GameActionManager.turn!=turn)return null;
+            var manager=AbstractDungeon.actionManager;
+            var current=manager.currentAction;
+            var queue=current instanceof DamageAction && current.target==player && current.source==enemy
+                    ?Set.copyOf(manager.actions):Set.<AbstractGameAction>of();
+            return new MeditateTick(current,player.currentHealth,player.currentBlock,enemy.currentHealth,enemy.currentBlock,queue);
+        }
+        void afterFrame(MeditateTick tick) {
+            if(tick==null)return;
+            if(movement==null && tick.action()==action && !AbstractDungeon.isScreenUp
+                    && AbstractDungeon.gridSelectScreen.selectedCards.isEmpty()) {
+                var expectedHand=new ArrayList<>(hand);var expectedDiscard=new ArrayList<>(discard);
+                for(var c:selected) {
+                    if(!expectedDiscard.contains(c))return;
+                    if(expectedHand.size()<10) {
+                        if(!c.retain)return;
+                        expectedHand.add(c);expectedDiscard.remove(c);
+                    }
+                }
+                if(expectedHand.equals(player.hand.group) && expectedDiscard.equals(player.discardPile.group))
+                    movement=HeadlessInteractionExport.object("selected_uuids",ids(selected),
+                        "hand_before",ids(hand),"discard_before",ids(discard),
+                        "hand_after",ids(player.hand.group),"discard_after",ids(player.discardPile.group));
+            }
+            if(movement==null || !player.stance.ID.equals("Calm") || tick.action()==null || !tick.action().isDone)return;
+            if(retaliation==null && tick.action() instanceof DamageAction && tick.action().source==enemy
+                    && tick.action().target==player && tick.hp()==player.currentHealth
+                    && field(tick.action(),"info") instanceof DamageInfo hit && hit.owner==enemy
+                    && hit.type==DamageInfo.DamageType.NORMAL && hit.output>0 && tick.block()-player.currentBlock==hit.output) {
+                var thorns=player.getPower("Thorns");
+                if(thorns!=null && thorns.amount>0) {
+                    var matches=AbstractDungeon.actionManager.actions.stream()
+                        .filter(a->!tick.priorActions().contains(a) && a instanceof DamageAction && a.target==enemy
+                            && a.source==player && !a.isDone && Boolean.TRUE.equals(field(a,"skipWait"))
+                            && field(a,"attackEffect")==AbstractGameAction.AttackEffect.SLASH_HORIZONTAL
+                            && field(a,"info") instanceof DamageInfo reply && reply.owner==player
+                            && reply.type==DamageInfo.DamageType.THORNS && reply.output==thorns.amount).toList();
+                    if(matches.size()==1) {
+                        retaliation=matches.get(0);
+                        blockedAttack=HeadlessInteractionExport.object("amount",hit.output,
+                            "block_before",tick.block(),"block_after",player.currentBlock);
+                    }
+                }
+            }
+            if(tick.enemyHp()<=0 || enemy.currentHealth!=0 || !enemy.isDying || enemy.halfDead
+                    || tick.hp()!=player.currentHealth || !room.monsters.areMonstersBasicallyDead())return;
+            String kind;int damage;
+            if(tick.action()==panache) {
+                kind="panache";damage=((int[])field(tick.action(),"damage"))[slot];
+            } else if(tick.action()==retaliation) {
+                kind="thorns";damage=((DamageInfo)field(tick.action(),"info")).output;
+            } else return;
+            kill=HeadlessInteractionExport.object("kind",kind,"monster_id",enemy.id,"monster_hp",tick.enemyHp(),
+                "monster_block",tick.enemyBlock(),"damage",damage,"player_hp",player.currentHealth,
+                "blocked_attack",kind.equals("thorns")?blockedAttack:null);
+        }
+        Map<String,Object> finish(Phase phase) {
+            if(kill==null || movement==null || phase!=Phase.REWARD && phase!=Phase.PROCEED
+                    || AbstractDungeon.getCurrRoom()!=room || !room.isBattleOver || room.phase!=AbstractRoom.RoomPhase.COMPLETE)
+                return null;
+            return HeadlessInteractionExport.object("schema","headless-meditate-resolution-v1","source_uuid",source.uuid.toString(),
+                "turn",turn,"movement",movement,"kill",kill);
+        }
+    }
+
+    private Phase chooseMeditateCard(int index,MeditateAction action) {
+        var p=AbstractDungeon.player;var grid=AbstractDungeon.gridSelectScreen;
+        var living=AbstractDungeon.getMonsters().monsters.stream()
+            .filter(m->m.currentHealth>0 && !m.isDying && !m.isEscaping && !m.halfDead).toList();
+        if(p.cardInUse==null || !p.cardInUse.cardID.equals("Meditate") || living.size()!=1
+                || index<0 || index>=grid.targetGroup.size() || grid.anyNumber
+                || grid.selectedCards.size()+1!=(Integer)field(grid,"numCards"))return super.chooseGridCard(index);
+        var chosen=new ArrayList<>(grid.selectedCards);
+        var card=grid.targetGroup.group.get(index);
+        if(chosen.contains(card))return super.chooseGridCard(index);
+        chosen.add(card);
+        pendingMeditate=new MeditateWitness(action,List.copyOf(chosen),living.get(0));
+        try {
+            var phase=super.chooseGridCard(index);
+            observedMeditate=pendingMeditate.finish(phase);
+            return phase;
+        } finally {pendingMeditate=null;}
     }
 
     @Override public Phase confirmGrid() {
@@ -267,6 +401,9 @@ public class HeadlessFlowKernel extends GameKernel {
     public Phase chooseGridCard(int cardIndex) {
         if(phase()!=Phase.CARD_SELECT || AbstractDungeon.screen!=AbstractDungeon.CurrentScreen.GRID)
             throw new IllegalStateException("not in grid select phase");
+        observedMeditate=null;
+        if(AbstractDungeon.actionManager.currentAction instanceof MeditateAction meditate)
+            return chooseMeditateCard(cardIndex,meditate);
         var grid=AbstractDungeon.gridSelectScreen;
         var player=AbstractDungeon.player;
         if(isNeowAstrolabeGrid() && grid.selectedCards.size()==2
@@ -388,6 +525,8 @@ public class HeadlessFlowKernel extends GameKernel {
     }
     @Override
     public void advanceOneFrame() {
+        var meditate=pendingMeditate;
+        var meditateTick=meditate==null?null:meditate.beforeFrame();
         var selectionStep=observeSelectionStart();
         var insertion=pendingInsertion;
         boolean watching=insertion!=null && observedInsertion==null
@@ -395,6 +534,7 @@ public class HeadlessFlowKernel extends GameKernel {
             && AbstractDungeon.cardRewardScreen.discoveryCard==insertion.offer();
         var drawBefore=watching?java.util.Set.copyOf(AbstractDungeon.player.drawPile.group):null;
         super.advanceOneFrame();
+        if(meditate!=null)meditate.afterFrame(meditateTick);
         observeSelectionEnd(selectionStep);
         if(watching && AbstractDungeon.cardRewardScreen.discoveryCard==null) {
             var added=AbstractDungeon.player.drawPile.group.stream().filter(c->!drawBefore.contains(c)).toList();

@@ -5,6 +5,7 @@
 namespace sts {
 constexpr int CHARACTER_SELECT_CONFIRM = 65535;
 bool isCharacterSelection(CardSelectTask task);
+bool headlessSingleHandEligible(CardSelectTask task, const CardInstance &card);
 void sortHeadlessSeekOptions(std::vector<CardInstance> &options);
 void openCharacterSelection(BattleContext &bc,CardSelectTask task,int count);
 bool validCharacterSelection(const BattleContext &bc,int option);
