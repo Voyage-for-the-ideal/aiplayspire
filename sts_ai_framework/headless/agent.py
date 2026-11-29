@@ -23,6 +23,47 @@ from ..models import GameAction
 
 ROLES = ("IRONCLAD", "THE_SILENT", "DEFECT", "WATCHER")
 _STOP_REQUESTED = False
+EXPERIMENT_ARMS = {
+    "legacy-deep": ("turn", "legacy"),
+    "layered-v1": ("turn", "layered-v1"),
+    "mcts": ("mcts", "legacy"),
+}
+TURN_LANE_SOFT_LIMIT = 896 * 2**20
+
+
+def experiment_search(arm):
+    mode, policy = EXPERIMENT_ARMS[arm]
+    settings = dict(search_mode=mode, search_policy=policy, search_profile="DEEP",
+                    max_expansions=1_000_000, timeout_ms=5000, reuse_path=False,
+                    segment_length=1, dedup_mode="default", tactical_ordering=True)
+    if mode == "turn":
+        settings["lane_memory_soft_limit_bytes"] = TURN_LANE_SOFT_LIMIT
+    return settings
+
+
+def check_experiment_reply(reply, settings):
+    require(reply)
+    metrics = reply.get("metrics", {})
+    names = {"search_mode": "search_mode", "search_policy": "search_policy",
+             "search_profile": "search_profile", "max_expansions": "requested_expansions",
+             "timeout_ms": "requested_timeout_ms", "segment_length": "segment_length",
+             "dedup_mode": "dedup_mode", "tactical_ordering": "tactical_ordering"}
+    if (any(metrics.get(dst) != settings[src] for src, dst in names.items())
+            or metrics.get("cache_hit") is not False or reply.get("continuations")):
+        raise ValueError("Experiment combat mode, budget, or reuse mismatch")
+    limit = settings.get("lane_memory_soft_limit_bytes")
+    if (metrics.get("lane_memory_soft_limit_bytes") != limit
+            or (type(metrics.get("memory_limit_hit")) is bool) != (limit is not None)):
+        raise ValueError("Experiment memory guard mismatch")
+
+
+def worker_peak_rss_bytes(worker):
+    for line in Path(f"/proc/{worker.process.pid}/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            value, unit = line.split()[1:]
+            if unit == "kB":
+                return int(value) * 1024
+    raise ValueError("Missing experiment worker RSS high-water mark")
 
 
 def request_stop(signum, frame):
@@ -72,9 +113,10 @@ def resource_sample(engine, cpp):
         except (OSError, ValueError): pass
     try:
         group=next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
-        for name,file in (('cgroup_memory_peak_bytes','memory.peak'),('cgroup_swap_peak_bytes','memory.swap.peak')):
-            sample[name]=int((Path('/sys/fs/cgroup')/group.lstrip('/')/file).read_text())
         root=Path('/sys/fs/cgroup')/group.lstrip('/')
+        for name,file in (('cgroup_memory_peak_bytes','memory.peak'),('cgroup_swap_peak_bytes','memory.swap.peak')):
+            try: sample[name]=int((root/file).read_text())
+            except (OSError,ValueError): pass
         sample['cgroup_memory_events']={k:int(v) for k,v in (line.split() for line in (root/'memory.events').read_text().splitlines())}
         cpu={k:int(v) for k,v in (line.split() for line in (root/'cpu.stat').read_text().splitlines())}
         sample['cgroup_cpu_seconds']=cpu['usage_usec']/1e6
@@ -118,6 +160,7 @@ def reusable_segment_step(snapshot, fingerprint, step):
 
 
 class HeadlessCollector:
+    experiment_arm = None
     combat_search = "legacy"
     frozen_budgets = None
     search_profile = "FAST"
@@ -130,17 +173,32 @@ class HeadlessCollector:
 
     def __init__(self, root, launcher, native, checkpoint, *, max_actions=3000, ascension=10,
                  combat_search="legacy", segment_length=1, dedup_mode="default", tactical_ordering=True,
-                 value_rule=ValueRule.LEGACY, output_root=None):
+                 value_rule=ValueRule.LEGACY, output_root=None, experiment_arm=None):
         self.root = Path(root).resolve(); self.launcher = launcher; self.native = native
         check_permits(self.root)
-        if Path(__file__).resolve()!=module_path(self.root/'repo','agent').resolve():
-            raise ValueError('Collector must load its own isolated runtime')
+        self.experiment_arm = experiment_arm
+        self.output_root = None
         self.value_rule = ValueRule(value_rule)
         if output_root is not None:
             self.output_root = Path(output_root).resolve(strict=True)
             reports = self.root / 'reports'
             if self.output_root == reports or not self.output_root.is_relative_to(reports):
                 raise ValueError('Experiment output must be a dedicated directory below runtime reports')
+        loaded = Path(__file__).resolve()
+        production = module_path(self.root/'repo', 'agent').resolve()
+        if experiment_arm is not None:
+            parent = self.root / "reports/combat-search-ab"
+            if self.output_root is None or not self.output_root.is_relative_to(parent):
+                raise ValueError("Combat search experiments require isolated output")
+            parts = self.output_root.relative_to(parent).parts
+            if len(parts) != 3 or parts[1] not in ("smoke", "formal") or parts[2] != experiment_arm:
+                raise ValueError("Unexpected combat search experiment output")
+            if loaded not in (production, parent / parts[0] / "overlay/sts_ai_framework/headless/agent.py"):
+                raise ValueError("Combat search experiment must load its own runtime")
+            if experiment_arm not in EXPERIMENT_ARMS or (combat_search, segment_length, dedup_mode, tactical_ordering) != ("legacy", 1, "default", True):
+                raise ValueError("Conflicting combat search experiment settings")
+        elif loaded != production:
+            raise ValueError('Collector must load its own isolated runtime')
         self.policy = HeadlessValuePolicy(checkpoint, value_rule=self.value_rule)
         self.model_sha = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
         # Every attempt keeps the adapter/build identity that actually produced it.
@@ -163,10 +221,13 @@ class HeadlessCollector:
         search_path = self.root / "combat-search.json"
         if search_path.exists():
             self.runtime_search = read_combat_search(search_path)
-            if combat_search != self.runtime_search["search_policy"]:
+            if experiment_arm is None and combat_search != self.runtime_search["search_policy"]:
                 raise ValueError("CLI policy differs from frozen combat-search.json")
             self.search_profile = self.runtime_search["search_profile"]
             self.runtime_hashes[search_path.name] = hashlib.sha256(search_path.read_bytes()).hexdigest()
+        if experiment_arm is not None:
+            self.runtime_search = experiment_search(experiment_arm)
+            self.search_profile = self.runtime_search["search_profile"]
 
     def budget_for(self, room):
         if self.frozen_budgets is None:
@@ -180,6 +241,8 @@ class HeadlessCollector:
 
     @property
     def combat_policy(self):
+        if self.experiment_arm is not None:
+            return self.experiment_arm
         return "native-"+self.search_profile.lower() if self.combat_search == "legacy" else self.combat_search
 
     def episode(self, role, seed, *, attempt_id=None):
@@ -229,7 +292,15 @@ class HeadlessCollector:
                         request["search_policy"] = self.combat_search
                     if self.segment_length != 1: request["segment_length"] = self.segment_length
                     if self.dedup_mode != "default": request["dedup_mode"] = self.dedup_mode
-                    if suffix and reusable_segment_step(before.snapshot, fingerprint, suffix[0]):
+                    if self.experiment_arm is not None:
+                        request.update(self.runtime_search, operation="search")
+                        search_started = time.monotonic()
+                        native = cpp.execute(request, timeout)
+                        check_experiment_reply(native, self.runtime_search)
+                        native["metrics"]["request_wall_ms"] = round((time.monotonic()-search_started)*1000, 3)
+                        peak = worker_peak_rss_bytes(cpp)
+                        resources["worker_peak_rss_bytes"] = max(resources.get("worker_peak_rss_bytes", 0), peak)
+                    elif suffix and reusable_segment_step(before.snapshot, fingerprint, suffix[0]):
                         native = suffix.pop(0)
                     else:
                         native = require(cpp.execute(request, timeout, check_cancel=lambda: check_permits(self.root))

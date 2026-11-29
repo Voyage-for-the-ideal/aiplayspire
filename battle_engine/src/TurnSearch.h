@@ -2,6 +2,7 @@
 #include "Snapshot.h"
 #include "sim/search/Action.h"
 #include <chrono>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -26,10 +27,13 @@ struct TurnSearchResult {
     int maxCompletedTurns=0, selectedCompletedTurns=0;
     long searchMicros=0;
     bool victory=false;
+    bool memoryLimitHit=false;
     std::string reason;
 };
 TurnSearchResult turnSearch(const sts::BattleContext &root, int maxExpansions, long timeoutMs,
-                            const std::string &profile, bool newTurnDedup=false);
+                            const std::string &profile, bool newTurnDedup=false,
+                            const std::function<bool()> &memoryLimitReached={});
 TurnSearchResult layeredTurnSearch(const sts::BattleContext &root, int maxExpansions, long timeoutMs,
-                                   bool tacticalOrdering=true);
+                                   bool tacticalOrdering=true,
+                                   const std::function<bool()> &memoryLimitReached={});
 }

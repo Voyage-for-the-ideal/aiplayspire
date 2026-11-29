@@ -76,3 +76,35 @@ bash "$W/repo/deploy/headless/run-value-ab.sh" --model-sha256 <本地模型SHA25
 `comparison.json` 分列终局楼层差及二幕 Boss 通过率差。楼层只比较两臂都验证终局的对局；
 Boss 通过以已独立回放的击杀回执为准。中止前已击杀仍算通过，其余未知单列。
 同时保留完整种子表、小样本的配对区间和逐局凭证；结果不自动发布为默认策略。
+
+## A15 战斗搜索三臂对照
+
+在同一个服务器采集目录的 `reports/combat-search-ab/<批次>/overlay` 放置实验 Python 源码：
+`sts_ai_framework/`、`battle_engine/`、`selectcard/` 的跟踪 Python 文件，以及
+`battle_engine/tests/fixtures/ironclad.json`、`selectcard/policy/vanilla_catalog.json`、
+`deploy/headless/run-combat-search-ab.sh`。把 `overlay/cardcrawl` 链接到当前运行目录的
+`repo/cardcrawl` 以复用内容目录。不复制模型、凭据、档案或可执行游戏。
+把候选 Release worker 与其 `.release.json` 放到该批次的 `native-bin/`，不要覆盖现役 worker。
+运行以下命令，传入服务器上固定的 A15 `epoch-3.pth` 绝对路径：
+
+```bash
+W="$(realpath -e /home/ubuntu/headless-spire-poc/current-collector)"
+bash "$W/reports/combat-search-ab/$B/overlay/deploy/headless/run-combat-search-ab.sh" "$B" "$CHECKPOINT" --preflight
+bash "$W/reports/combat-search-ab/$B/overlay/deploy/headless/run-combat-search-ab.sh" "$B" "$CHECKPOINT" --run
+```
+
+三臂使用同一候选 Release worker：`legacy / DEEP`、`layered-v1` 和 `mcts` 各占一条单核进程线，
+每路限 1 GiB、禁用 swap。每步 5 秒、最多 100 万次展开，关闭路径复用和分段。
+实验 legacy 和 layered 两臂在整路内存到 896 MiB 时提前返回已找到的动作，单独报告 `memory_limit_hit`。
+两种回合搜索均用完整 MessagePack 键和轻量路径记录；layered 仍按首动作分开去重，已访问键保留到搜索结束，
+剪枝时立即释放该分支待展开的战斗状态。
+Linux glibc 下，下一手起搜前若整路已达 768 MiB，先尝试归还上一手留下的空闲分配页，再判断软线。
+冒烟须包含原触顶种子 `202611270950000` 并核验其终局；两条回合搜索路峰值须低于或等于 960 MiB，
+三臂均要求无 OOM、worker 退出或回执失配。
+
+`--run` 先跑 12 局独立冒烟，通过后自动运行 80 组同种子正式对照（共 240 局）；
+`--smoke-only` 通过后停止；`--formal-only` 保留模型、worker 和配置预检，但直接启动 240 局正式对照。
+新批次 manifest 冻结候选哈希、软线和实际要跑的阶段。
+`status.json` 记录阶段，`smoke/comparison.json` 和 `comparison.json` 分别记录冒烟、正式结果，
+包括 worker RSS 峰值、内存提前停止频率和展开数。中止不是战败，搜索计数单位不跨算法比较。
+报告只用于评估，生产默认、训练数据和只读服务保持原样。

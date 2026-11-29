@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import os
+import sys
 import tempfile
 import unittest
 
@@ -46,3 +47,28 @@ class UnlimitedSearchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Collection stop requested"):
             w.execute({}, 0, check_cancel=closed)
         self.assertIsNone(w.process)
+
+    @unittest.skipUnless(sys.platform == "linux" and WORKER.exists()
+                         and Path("/sys/fs/cgroup/cgroup.controllers").is_file(),
+                         "Requires a Linux cgroup v2 worker")
+    def test_opt_in_guard_stops_before_first_expansion_and_worker_keeps_serving(self):
+        worker = Worker(WORKER)
+        self.addCleanup(worker.close)
+        snapshot = load(ROOT / "tests/fixtures/ironclad.json")
+        request = dict(snapshot=snapshot, operation="search", search_profile="DEEP", max_expansions=30,
+                       timeout_ms=5000, lane_memory_soft_limit_bytes=1)
+        for policy in ("legacy", "layered-v1"):
+            with self.subTest(policy=policy):
+                stopped = worker.execute(dict(request, search_policy=policy), 5000)
+                self.assertTrue(stopped["supported"], stopped)
+                metrics = stopped["metrics"]
+                self.assertTrue(metrics["memory_limit_hit"])
+                self.assertEqual(metrics["search_stop_reason"], "MEMORY_LIMIT")
+                self.assertEqual(metrics["expanded_nodes"], 0)
+                self.assertEqual(len(stopped["commands"]), 1)
+                later = worker.execute(dict(request, search_policy=policy, lane_memory_soft_limit_bytes=2**50), 5000)
+                self.assertTrue(later["supported"], later)
+                self.assertIs(later["metrics"]["memory_limit_hit"], False)
+                self.assertGreater(later["metrics"]["expanded_nodes"], 0)
+                self.assertEqual(metrics["worker_generation"], later["metrics"]["worker_generation"])
+        self.assertFalse(worker.execute(dict(request, search_mode="mcts"), 5000)["supported"])

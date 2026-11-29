@@ -22,7 +22,7 @@ struct Session::Cache {
     int cap=0;long budget=0;
     std::vector<search::Action> path;std::size_t offset=0;
 };
-Session::Session() : state(new Cache{}) {}
+Session::Session(LaneMemoryProbe probe) : state(new Cache{}),laneMemoryReached(std::move(probe)) {}
 Session::~Session() = default;
 namespace {
 Json layeredPathContext(const Json &snapshot,const std::array<int,5> &targets,bool exactRngSupported=false) {
@@ -1061,12 +1061,23 @@ Json Session::search(const Json &request) {
     require(mode=="turn" || mode=="mcts","unknown_search_mode");
     require(policy=="legacy" || (policy=="layered-v1" && mode=="turn"),"unknown_search_policy");
     require(budget!=0 || (policy=="legacy" && mode=="turn"),"unlimited_time_requires_legacy_turn_search");
+    std::int64_t laneMemoryLimit=0;
+    std::function<bool()> memoryLimitReached;
+    if(const auto limit=request.find("lane_memory_soft_limit_bytes");limit!=request.end()) {
+        require(limit->is_number_integer(),"invalid_lane_memory_soft_limit");
+        laneMemoryLimit=limit->get<std::int64_t>();
+        require(laneMemoryLimit>0,"invalid_lane_memory_soft_limit");
+        require(mode=="turn" && (policy=="layered-v1" || profile=="DEEP") &&
+            request.value("operation",std::string())=="search","lane_memory_limit_requires_deep_or_layered_search");
+        require(bool(laneMemoryReached),"lane_memory_guard_unavailable");
+        memoryLimitReached=[this,laneMemoryLimit]{return laneMemoryReached(laneMemoryLimit);};
+    }
     auto pools=snapshot.value("_combat_card_pools",Json());auto ids=identity(bc,currentIds);auto key=stateKey(bc);auto attributes=cardAttributes(snapshot);
     const bool layered=policy=="layered-v1";
     const auto pathContext=layered?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
     const bool layeredReuse=layered && request.value("operation",std::string("search"))=="search" &&
         request.value("reuse_path",true) && !pathContext.is_null();
-    const bool reusable=layered?layeredReuse:!headless;
+    const bool reusable=!memoryLimitReached && (layered?layeredReuse:!headless);
     bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile && cache.mode==mode && cache.policy==policy &&
         cache.dedup==dedup && cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
         !key.is_null() && key==cache.expected && !ids.is_null() && ids==cache.identities && cache.attributes==attributes && cache.offset<cache.path.size();
@@ -1116,7 +1127,8 @@ Json Session::search(const Json &request) {
             search::BattleScumSearcher2 solver(bc);solver.allowPotions=true;solver.allowRootPotions=true;solver.search(cap,budget);
             cache.path=solver.bestActionSequence;expansions=int(solver.root.simulationCount);stop=solver.stopReason;
         } else {
-            effort=policy=="layered-v1"?layeredTurnSearch(bc,cap,budget,tacticalOrdering):turnSearch(bc,cap,budget,profile,dedup=="new_turn");
+            effort=policy=="layered-v1"?layeredTurnSearch(bc,cap,budget,tacticalOrdering,memoryLimitReached):
+                turnSearch(bc,cap,budget,profile,dedup=="new_turn",memoryLimitReached);
             cache.path=std::move(effort.path);expansions=effort.expansions;duplicates=effort.duplicates;stop=effort.reason;
         }
     }
@@ -1259,6 +1271,8 @@ Json Session::search(const Json &request) {
         {"predicted_outcome",int(bc.outcome)}};
     response["metrics"].update(Json{{"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
         {"segment_length",segment},{"dedup_mode",dedup},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
+    if(memoryLimitReached)response["metrics"].update(Json{{"lane_memory_soft_limit_bytes",laneMemoryLimit},
+        {"memory_limit_hit",effort.memoryLimitHit}});
     if(policy=="layered-v1")response["metrics"].update(Json{
         {"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
         {"max_completed_turns",effort.maxCompletedTurns},{"selected_completed_turns",effort.selectedCompletedTurns},
