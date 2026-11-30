@@ -140,7 +140,7 @@ public final class AiClient {
         JsonObject next = new JsonObject();
         next.add("snapshot", actual);
         next.addProperty("session_id", session);
-        next.addProperty("search_policy", System.getProperty("battleai.searchPolicy", "legacy"));
+        next.addProperty("search_policy", "layered-v1");
         next.addProperty("tactical_ordering", Boolean.parseBoolean(System.getProperty("battleai.tacticalOrdering", "true")));
         next.addProperty("search_profile", profile.name());
         int cap = Integer.getInteger("battleai.maxExpansions", profile.maxExpansions());
@@ -149,7 +149,7 @@ public final class AiClient {
         next.addProperty("timeout_ms", BackendEndpoint.timeoutMillis(profile.nativeTimeoutMillis()));
         int length = Integer.getInteger("battleai.segmentLength", 1);
         next.addProperty("segment_length", length);
-        next.addProperty("dedup_mode", System.getProperty("battleai.dedupMode", "default"));
+        next.addProperty("dedup_mode", "default");
         // Hashes refer to this immutable observation. Compare configuration as well as state:
         // changing the player's profile cancels the remainder of the previous plan.
         if (request != null) {

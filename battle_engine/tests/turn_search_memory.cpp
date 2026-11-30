@@ -12,10 +12,9 @@ bool winsWith(const sts::BattleContext &root,const bridge::TurnSearchResult &res
     return state.outcome==sts::Outcome::PLAYER_VICTORY;
 }
 
-bool check(sts::BattleContext root,bool layered) {
+bool check(sts::BattleContext root) {
     auto search=[&](const std::function<bool()> &probe){
-        return layered?bridge::layeredTurnSearch(root,200,10000,true,probe):
-            bridge::turnSearch(root,200,0,"DEEP",false,probe);
+        return bridge::layeredTurnSearch(root,200,10000,true,probe);
     };
     const auto early=search([]{return true;});
     if(!early.memoryLimitHit || early.expansions || early.reason!="MEMORY_LIMIT" ||
@@ -25,7 +24,7 @@ bool check(sts::BattleContext root,bool layered) {
     }
 
     // One damaging card now wins. Find a probe position after that win where
-    // the DEEP search would otherwise continue expanding siblings.
+    // layered-v1 would otherwise continue expanding siblings.
     root.monsters.monsterCount=1;
     root.monsters.monstersAlive=1;
     root.monsters.arr[0].curHp=1;
@@ -45,8 +44,8 @@ int main(int argc,char **argv) {
     if(argc!=2)return 1;
     std::ifstream input(argv[1]);
     auto root=bridge::importSnapshot(bridge::Json::parse(input)).battle;
-    for(bool layered:{false,true})if(!check(root,layered)) {
-        std::cerr<<(layered?"layered-v1":"legacy")<<" memory regression failed\n";
+    if(!check(root)) {
+        std::cerr<<"layered-v1 memory regression failed\n";
         return 1;
     }
     return 0;

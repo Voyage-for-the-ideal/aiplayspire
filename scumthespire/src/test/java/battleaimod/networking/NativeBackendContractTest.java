@@ -166,7 +166,13 @@ public class NativeBackendContractTest {
             request.addProperty("timeout_ms", 2000);
             JsonObject result = second.search(request);
             assertTrue(result.get("supported").getAsBoolean());
+            assertEquals("layered-v1", result.getAsJsonObject("metrics").get("search_policy").getAsString());
             assertTrue(result.getAsJsonArray("commands").get(0).getAsJsonObject().has("expected_context"));
+            request.addProperty("search_policy", "legacy");
+            assertEquals("unknown_search_policy", assertThrows(IllegalStateException.class, () -> second.search(request)).getMessage());
+            request.remove("search_policy");
+            request.addProperty("search_mode", "mcts");
+            assertEquals("unknown_search_mode", assertThrows(IllegalStateException.class, () -> second.search(request)).getMessage());
         }
     }
 

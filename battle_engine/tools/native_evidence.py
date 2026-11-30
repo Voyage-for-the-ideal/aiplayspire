@@ -15,7 +15,7 @@ def freeze(args):
     for room in ("MONSTER","ELITE","BOSS"):
         cfg=budgets[room]
         for key in ("timeout_ms","max_expansions"):
-            if type(cfg.get(key)) is not int or cfg[key] < (0 if key=="timeout_ms" and args.policy=="legacy" else 1): raise ValueError("Invalid room budget: "+room)
+            if type(cfg.get(key)) is not int or cfg[key] < 1: raise ValueError("Invalid room budget: "+room)
     key=lambda obj: hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     identity={"config":runtime,"model_sha256":digest(args.model)}
     return {"runtime_id":key(identity),"runtime":identity,"budget_id":key(budgets),"budgets":budgets,
@@ -46,8 +46,8 @@ def main(argv=None):
     f=sub.add_parser("freeze")
     for name in ("runtime","budgets","model","worker","dll","output"):
         f.add_argument("--"+name,type=Path,required=True)
-    f.add_argument("--policy",choices=("legacy","layered-v1"),required=True)
-    f.add_argument("--dedup-mode",choices=("default","new_turn"),required=True)
+    f.add_argument("--policy",choices=("layered-v1",),required=True)
+    f.add_argument("--dedup-mode",choices=("default",),required=True)
     f.add_argument("--segment-length",type=int,choices=(1,2,4),required=True)
     f.add_argument("--tactical-ordering",action=argparse.BooleanOptionalAction,required=True)
     a=sub.add_parser("assemble")

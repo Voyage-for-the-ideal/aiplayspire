@@ -1,7 +1,7 @@
 """Frozen search settings for the Linux collector and its launcher."""
 import json
 
-from battle_engine.profiles import TURN_POLICIES
+from battle_engine.profiles import TURN_POLICY
 
 
 def read_combat_search(path):
@@ -11,17 +11,17 @@ def read_combat_search(path):
             "lane_memory_soft_limit_bytes", "reuse_path"}:
         raise ValueError("Unexpected combat-search.json settings")
     policy, profile = cfg["search_policy"], cfg["search_profile"]
-    if policy not in TURN_POLICIES or profile not in ("FAST", "BALANCED", "DEEP"):
+    if policy != TURN_POLICY or profile not in ("FAST", "BALANCED", "DEEP"):
         raise ValueError("Invalid combat search policy/profile")
     for key, low, high in (("max_expansions", 1, 1_000_000),
-                           ("timeout_ms", 0 if policy == "legacy" else 1, 90_000)):
+                           ("timeout_ms", 1, 90_000)):
         if type(cfg[key]) is not int or not low <= cfg[key] <= high:
             raise ValueError("Invalid combat " + key)
     if "reuse_path" in cfg and type(cfg["reuse_path"]) is not bool:
         raise ValueError("Invalid combat reuse_path")
     if "lane_memory_soft_limit_bytes" in cfg:
         limit = cfg["lane_memory_soft_limit_bytes"]
-        if type(limit) is not int or not 1 <= limit < 2**63 or (policy != "layered-v1" and profile != "DEEP"):
+        if type(limit) is not int or not 1 <= limit < 2**63:
             raise ValueError("Invalid combat lane_memory_soft_limit_bytes")
     return cfg
 

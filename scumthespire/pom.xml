@@ -5,10 +5,10 @@
 
     <groupId>autoplay</groupId>
     <artifactId>BattleAiMod</artifactId>
-    <version>2.0.3</version>
+    <version>3.0.0</version>
     <packaging>jar</packaging>
     <name>Battle Ai Mod</name>
-    <description>In-process native combat search for Windows x64. Start Steve runs the shared C++ simulator through JNI and executes guarded commands in the live game. No search server or external gateway.</description>
+    <description>In-process layered-v1 combat search for Windows x64. Start Steve runs the shared C++ simulator through JNI and executes guarded commands in the live game. No search server or external gateway.</description>
 
     <!-- 1.6 adds optional loopback native-backend readiness, guarded commands, and replay projections. -->
     <properties>

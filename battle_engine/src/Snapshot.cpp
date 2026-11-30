@@ -8,7 +8,6 @@
 #include "sim/search/ActionEnumerator.h"
 #include "convert/BattleConverter.h"
 #include "game/Game.h"
-#include "sim/search/BattleScumSearcher2.h"
 #include "combat/MonsterSpawnObserver.h"
 #include <chrono>
 #include <optional>
@@ -17,7 +16,7 @@
 using namespace sts;
 namespace bridge {
 struct Session::Cache {
-    std::string owner,profile,mode,policy;bool tacticalOrdering=true; std::string dedup; Json expected,identities,pools,attributes;
+    std::string owner,profile;bool tacticalOrdering=true; Json expected,identities,pools,attributes;
     Json pathContext, expectedProjection;
     int cap=0;long budget=0;
     std::vector<search::Action> path;std::size_t offset=0;
@@ -970,6 +969,10 @@ Json Session::search(const Json &request) {
         if(cache.owner==request.value("session_id",std::string()))cache=Cache{};
         return {{"supported",true}};
     }
+    const auto policy=request.value("search_policy",std::string("layered-v1"));
+    require(policy=="layered-v1","unknown_search_policy");
+    require(request.value("search_mode",std::string("turn"))=="turn","unknown_search_mode");
+    require(request.value("dedup_mode",std::string("default"))=="default","unknown_dedup_mode");
     const int segment=request.value("segment_length",1);
     require(segment==1 || segment==2 || segment==4,"invalid_segment_length");
     auto start=std::chrono::steady_clock::now();
@@ -999,9 +1002,8 @@ Json Session::search(const Json &request) {
         std::vector<search::Action> actions;search::ActionEnumerationOptions options;
         search::enumerateActions(bc,options,true,actions);
         Json ranks=Json::array();
-        const bool layered=request.value("search_policy",std::string("legacy"))=="layered-v1";
         for(const auto &a:actions)ranks.push_back({{"type",int(a.getActionType())},{"source",a.getSourceIdx()},
-            {"target",a.getTargetIdx()},{"priority",layered?layeredPriority(bc,a):priority(bc,a)}});
+            {"target",a.getTargetIdx()},{"priority",layeredPriority(bc,a)}});
         Json selections=Json::array();
         for(int i=0;i<bc.cards.cardsInHand;++i){Json scores=Json::array();
             for(auto purpose:{search::SelectionPurpose::DISCARD,search::SelectionPurpose::EXHAUST,
@@ -1050,46 +1052,39 @@ Json Session::search(const Json &request) {
         remember(bc.cards.drawPile,player.at("draw_pile"));remember(bc.cards.discardPile,player.at("discard_pile"));remember(bc.cards.exhaustPile,player.at("exhaust_pile"));
     } else currentIds=imported.selectionIdentities;
     auto owner=request.value("session_id",std::string());auto profile=request.value("search_profile",std::string("BALANCED"));
-    auto mode=request.value("search_mode",std::string("turn"));
-    const auto policy=request.value("search_policy",std::string("legacy"));
-    const auto dedup=request.value("dedup_mode",std::string("default"));
-    require(dedup=="default" || (dedup=="new_turn" && policy=="legacy" && mode=="turn"),"unknown_dedup_mode");
     const bool tacticalOrdering=request.value("tactical_ordering",true);
-    int cap=std::clamp(request.value("max_expansions",15000),1,1000000);const long requestedBudget=request.value("timeout_ms",2000L);
-    const long budget=requestedBudget==0?0:std::clamp(requestedBudget,1L,90000L);
+    int cap=std::clamp(request.value("max_expansions",15000),1,1000000);
+    const long requestedBudget=request.value("timeout_ms",2000L);
+    require(requestedBudget>0,"positive_search_timeout_required");
+    const long budget=std::min(requestedBudget,90000L);
     require(profile=="FAST" || profile=="BALANCED" || profile=="DEEP","unknown_search_profile");
-    require(mode=="turn" || mode=="mcts","unknown_search_mode");
-    require(policy=="legacy" || (policy=="layered-v1" && mode=="turn"),"unknown_search_policy");
-    require(budget!=0 || (policy=="legacy" && mode=="turn"),"unlimited_time_requires_legacy_turn_search");
     std::int64_t laneMemoryLimit=0;
     std::function<bool()> memoryLimitReached;
     if(const auto limit=request.find("lane_memory_soft_limit_bytes");limit!=request.end()) {
         require(limit->is_number_integer(),"invalid_lane_memory_soft_limit");
         laneMemoryLimit=limit->get<std::int64_t>();
         require(laneMemoryLimit>0,"invalid_lane_memory_soft_limit");
-        require(mode=="turn" && (policy=="layered-v1" || profile=="DEEP") &&
-            request.value("operation",std::string())=="search","lane_memory_limit_requires_deep_or_layered_search");
+        require(request.value("operation",std::string())=="search","lane_memory_limit_requires_search");
         require(bool(laneMemoryReached),"lane_memory_guard_unavailable");
         memoryLimitReached=[this,laneMemoryLimit]{return laneMemoryReached(laneMemoryLimit);};
     }
     auto pools=snapshot.value("_combat_card_pools",Json());auto ids=identity(bc,currentIds);auto key=stateKey(bc);auto attributes=cardAttributes(snapshot);
-    const bool layered=policy=="layered-v1";
-    const auto pathContext=layered?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
-    const bool layeredReuse=layered && request.value("operation",std::string("search"))=="search" &&
+    const auto pathContext=layeredPathContext(snapshot,imported.monsterMap,headless);
+    const bool pathReuse= request.value("operation",std::string("search"))=="search" &&
         request.value("reuse_path",true) && !pathContext.is_null();
-    const bool reusable=!memoryLimitReached && (layered?layeredReuse:!headless);
-    bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile && cache.mode==mode && cache.policy==policy &&
-        cache.dedup==dedup && cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
+    const bool reusable=!memoryLimitReached && pathReuse;
+    bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile &&
+        cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
         !key.is_null() && key==cache.expected && !ids.is_null() && ids==cache.identities && cache.attributes==attributes && cache.offset<cache.path.size();
-    if(hit && layered)hit=cache.pathContext==pathContext && cache.expectedProjection==imported.before &&
+    if(hit)hit=cache.pathContext==pathContext && cache.expectedProjection==imported.before &&
         cache.path[cache.offset].isValidAction(bc);
     Json cacheDiff;
     if(request.value("debug_keys",false) && cache.owner==owner)cacheDiff={{"state",Json::diff(cache.expected,key)},{"identity",Json::diff(cache.identities,ids)}};
     int expansions=0,duplicates=0;std::string stop="PATH_CACHE";
     TurnSearchResult effort;
     if(!hit) {
-        cache=Cache{};cache.owner=owner;cache.profile=profile;cache.mode=mode;cache.pools=pools;cache.attributes=attributes;
-        cache.policy=policy;cache.dedup=dedup;cache.tacticalOrdering=tacticalOrdering;
+        cache=Cache{};cache.owner=owner;cache.profile=profile;cache.pools=pools;cache.attributes=attributes;
+        cache.tacticalOrdering=tacticalOrdering;
         cache.cap=cap;cache.budget=budget;
         if(request.value("operation",std::string())=="predict") {
             const auto &forced=request.at("command");const std::string type=forced.at("type");
@@ -1123,12 +1118,8 @@ Json Session::search(const Json &request) {
             }
             search::Action chosen(kind,index,target);require(chosen.isValidAction(bc),"invalid_prediction_action");
             cache.path={chosen};stop="PREDICT_ONLY";
-        } else if(mode=="mcts") {
-            search::BattleScumSearcher2 solver(bc);solver.allowPotions=true;solver.allowRootPotions=true;solver.search(cap,budget);
-            cache.path=solver.bestActionSequence;expansions=int(solver.root.simulationCount);stop=solver.stopReason;
         } else {
-            effort=policy=="layered-v1"?layeredTurnSearch(bc,cap,budget,tacticalOrdering,memoryLimitReached):
-                turnSearch(bc,cap,budget,profile,dedup=="new_turn",memoryLimitReached);
+            effort=layeredTurnSearch(bc,cap,budget,tacticalOrdering,memoryLimitReached);
             cache.path=std::move(effort.path);expansions=effort.expansions;duplicates=effort.duplicates;stop=effort.reason;
         }
     }
@@ -1236,10 +1227,10 @@ Json Session::search(const Json &request) {
     require(!bc.undefinedBehaviorEvoked,"engine_undefined_behavior");
     bool normal=bc.inputState==InputState::PLAYER_NORMAL && bc.outcome==Outcome::UNDECIDED;
     cache.expected=normal && !imported.roster.changed?stateKey(bc):Json();cache.identities=identity(bc,currentIds);
-    if(layered) {
+    {
         // A suffix may be useful after moves in the same player turn. Never
         // commit the remainder across an opponent turn, selector or spawn.
-        const bool retain=layeredReuse && action.getActionType()!=search::ActionType::END_TURN && beforeTurn==bc.turn &&
+        const bool retain=pathReuse && action.getActionType()!=search::ActionType::END_TURN && beforeTurn==bc.turn &&
             imported.selectionScreen.empty() && !cache.expected.is_null() && !cache.identities.is_null() &&
             cache.offset<cache.path.size();
         cache.pathContext=retain?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
@@ -1265,16 +1256,15 @@ Json Session::search(const Json &request) {
         {"commands",Json::array({{{"command",cmd.dump()},{"expected_before",imported.before},{"expected_context",context}}})},
         {"should_replan",true},{"battle_complete",false},{"stop_reason","single_action_replan"},
         {"metrics",{{"backend","cpp"},{"import_ms",ms(start,importedAt)},{"search_ms",ms(importedAt,end)},
-        {"simulations",mode=="mcts"?expansions:0},{"expanded_nodes",expansions},{"duplicates",duplicates},
+        {"expanded_nodes",expansions},{"duplicates",duplicates},
         {"cache_hit",hit},{"cached_actions_remaining",cache.path.size()-cache.offset},
-        {"search_mode",mode},{"search_profile",profile},{"search_stop_reason",stop}}},
+        {"search_mode","turn"},{"search_profile",profile},{"search_stop_reason",stop}}},
         {"predicted_outcome",int(bc.outcome)}};
     response["metrics"].update(Json{{"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
-        {"segment_length",segment},{"dedup_mode",dedup},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
+        {"segment_length",segment},{"dedup_mode","default"},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
     if(memoryLimitReached)response["metrics"].update(Json{{"lane_memory_soft_limit_bytes",laneMemoryLimit},
         {"memory_limit_hit",effort.memoryLimitHit}});
-    if(policy=="layered-v1")response["metrics"].update(Json{
-        {"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
+    response["metrics"].update(Json{
         {"max_completed_turns",effort.maxCompletedTurns},{"selected_completed_turns",effort.selectedCompletedTurns},
         {"planner_us",effort.searchMicros}});
     // Supported selectors have an explicit observable screen; terminal cleanup

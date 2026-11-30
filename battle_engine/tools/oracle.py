@@ -71,9 +71,7 @@ def main(argv=None):
     parser.add_argument("--snapshot",type=Path,required=True)
     parser.add_argument("--battle-jar",type=Path,default=ROOT.parent/"scumthespire/target/BattleAiMod.jar")
     parser.add_argument("--segment-length",type=int,choices=(1,2,4),default=1)
-    parser.add_argument("--search-policy",choices=("legacy","layered-v1"),default="legacy")
     parser.add_argument("--tactical-ordering",action=argparse.BooleanOptionalAction,default=True)
-    parser.add_argument("--dedup-mode",choices=("default","new_turn"),default="default")
     parser.add_argument("--profile",choices=("FAST","BALANCED","DEEP"),default="BALANCED")
     parser.add_argument("--budget-ms",type=int)
     parser.add_argument("--max-expansions",type=int)
@@ -114,7 +112,6 @@ def main(argv=None):
     trace=runtime/"trace.jsonl"
     env["JAVA_TOOL_OPTIONS"]+=f' -Daiplayspire.smokeSnapshot="{args.snapshot.resolve(strict=True)}" -Dbattleai.trace="{trace}"'
     env["JAVA_TOOL_OPTIONS"]+=f' -Dbattleai.segmentLength={args.segment_length} -Daiplayspire.smokeAuto={str(args.auto_start).lower()} -Duser.home="{runtime}"'
-    env["JAVA_TOOL_OPTIONS"]+=f" -Dbattleai.searchPolicy={args.search_policy} -Dbattleai.dedupMode={args.dedup_mode}"
     env["JAVA_TOOL_OPTIONS"]+=f" -Dbattleai.tacticalOrdering={str(args.tactical_ordering).lower()}"
     if args.selector_case: env["JAVA_TOOL_OPTIONS"]+=f" -Daiplayspire.selectorCase={args.selector_case}"
     if args.test_takeover: env["JAVA_TOOL_OPTIONS"]+=" -Daiplayspire.testTakeover=true"

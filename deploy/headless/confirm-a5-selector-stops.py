@@ -44,9 +44,6 @@ def main():
         collector = HeadlessCollector(root, str(root / 'tools/start-session.sh'),
                                       str(root / 'native-bin/battle-engine-worker'),
                                       str(root / 'value-format12.pth'), ascension=5)
-        if collector.runtime_search != dict(search_profile='DEEP', search_policy='legacy',
-                                            max_expansions=15000, timeout_ms=0):
-            raise ValueError('Expected frozen legacy / DEEP / 15000 / 0')
         for seed in args.seed:
             tag = '-' + args.label if args.label else ''
             out = root / 'reports' / f'pilot-{seed}{tag}.json'

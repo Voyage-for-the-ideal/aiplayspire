@@ -16,7 +16,7 @@
 | 项目 | 状态 |
 |---|---|
 | 三个个人 fork 的迁移前分支 | 已推送，462 个本地文件的 Git blob 与远端 tree 逐项一致 |
-| C++ 回合内 DFS／回合间价值优先队列 | 已实现，MCTS 保留为显式离线对照 |
+| C++ 分层战斗搜索 | 产品内只运行 `layered-v1` |
 | 评分／排序 | 已迁移部分通用和角色机制，尚缺完整 Java 分项、顺序和终局收益对等验证 |
 | 常驻进程、超时隔离、请求标识、路径复用 | 已实现，有离线回归 |
 | 四角色原版全部机制 | 未完成；分派目录不等于交互正确性 |
@@ -58,7 +58,7 @@ Java 对照后端原来的 10／30／90 秒上限保留。两个启动脚本默�
 
 - `battle-engine-worker.exe`：兼容旧的单次 JSON 输入／输出。
 - `battle-engine-worker.exe --serve`：一行一个 JSON 请求和响应，响应回显 `request_id`，stdout 只输出协议；引擎诊断重定向到 stderr。
-- 搜索请求：`snapshot`、`session_id`、`search_profile`、`max_expansions`、`timeout_ms`；可显式指定 `search_mode=mcts` 作离线对照。
+- 搜索请求：`snapshot`、`session_id`、`search_profile`、`max_expansions`、`timeout_ms`；现役 worker 和 JNI 统一使用 `layered-v1`。
 - 诊断操作：`import`、`rng_probe`、`evaluate`、`step`。`step` 只用于离线单卡效果测试。
 - `release_session` 清理所属会话的缓存，不终止 worker。网关在 TCP 会话结束时调用。
 - worker 超时、崩溃、错误响应或响应标识失配时清理进程，当前动作不自动重试；下一请求建立新进程。

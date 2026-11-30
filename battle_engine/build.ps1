@@ -23,7 +23,7 @@ if ($cmake) {
     if (!(Test-Path $vswhere)) { throw 'Install/configure a C++17 toolchain (MSVC or CMake + MinGW) first.' }
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (!$vs) { throw 'Visual Studio C++ tools were not found.' }
-    $sources = @(Get-ChildItem "$vendor/src" -Filter *.cpp -Recurse | ForEach-Object { $_.FullName })
+    $sources = @(Get-ChildItem "$vendor/src" -Filter *.cpp -Recurse | Where-Object { $_.BaseName -notin @("BattleScumSearcher2", "ScumSearchAgent2") } | ForEach-Object { $_.FullName })
     $sources += "$root/src/Snapshot.cpp", "$root/src/SelectionSnapshot.cpp", "$root/src/TurnSearch.cpp", "$root/src/MonsterRoster.cpp", "$root/src/main.cpp", "$root/src/NativeBindings.cpp"
     $flags = @('/nologo', '/std:c++17', '/EHsc', '/O2', '/MT', "/MP$Jobs", '/utf-8', '/DNOMINMAX',
         "/FI`"$root/src/MsvcCompat.h`"", "/I`"$vendor/include`"", "/I`"$vendor/json/include`"", "/I`"$env:JAVA_HOME/include`"", "/I`"$env:JAVA_HOME/include/win32`"", '/c')

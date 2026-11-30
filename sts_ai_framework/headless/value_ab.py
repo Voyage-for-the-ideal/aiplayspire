@@ -57,6 +57,10 @@ def frozen_inputs(root, model_sha256):
     model = root / 'value-format12.pth'
     if sha(model) != model_sha256:
         raise ValueError('Server checkpoint does not match the local .env checkpoint SHA-256')
+    # Archived receipts keep their actual legacy provenance. Never launch a
+    # different search under the old cohort identity.
+    if SEARCH['search_policy'] != agent.TURN_POLICY:
+        raise ValueError('This frozen experiment requires the historical runtime (Git 710280f)')
     if agent.read_combat_search(root / 'combat-search.json') != SEARCH:
         raise ValueError('Current combat-search.json differs from the frozen A/B search settings')
     base = root.parent

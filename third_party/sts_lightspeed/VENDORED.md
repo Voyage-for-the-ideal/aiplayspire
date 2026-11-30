@@ -33,7 +33,7 @@
 - 2026-11-03：新增 `CharacterCards` 部分静默／观者效果和严格分派目录；未实现的出牌在 Release 版抛错。补齐基础姿态切换、真言进入神格、生成牌 Master Reality 升级；这些只做了离线效果校验，交互覆盖仍待补齐。
 - 新增 `ExecutionBudget`，回合搜索 deadline 可中断动作队列；执行器循环上限改为异常，避免 Release 版持续循环污染 JSONL。
 - `Cards.h` 的 `getCardColor` 修正 8 个静态表错位；`Player.h` 的遗物模板用 `if constexpr` 避免无效移位分支编译告警；`CardInstance` 补不可手动打出、Grand Finale、Signature Move 合法性检查。
-- 回合搜索、评分、路径缓存均放在 `battle_engine/`，保留上游 MCTS；四角色完整迁移状态见根目录 `docs/LIGHTSPEED_MIGRATION.md`。
+- 回合搜索、评分、路径缓存均放在 `battle_engine/`，产品 worker/JNI 不编译 MCTS；vendored 的离线反事实工具仍可使用它。四角色完整迁移状态见根目录 `docs/LIGHTSPEED_MIGRATION.md`。
 
 优先做法是：能在 `battle_engine/` 里适配的，就不要改 `third_party/`。
 

@@ -252,7 +252,7 @@ class HeadlessActionOrderTests(unittest.TestCase):
             'command':{'type':'CARD','card_index':0,'monster_index':-1}},1000)
         self.assertEqual((direct['supported'],direct.get('reason')),(False,'fetch_autoplay_queued_item'))
         result=self.worker.execute({'snapshot':self.s,'search_profile':'DEEP',
-                                    'max_expansions':15000,'timeout_ms':0},1000)
+                                    'max_expansions':15000,'timeout_ms':500},1000)
         self.assertTrue(result['supported'],result)
         self.assertIn('"type":"END"',result['commands'][0]['command'])
 

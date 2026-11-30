@@ -54,7 +54,7 @@
 - 具名机制评分：毒的近两次伤害、小刀／抽弃引擎、未来无实体、幽魂形态负敏捷、平静退出、真言、保留和姿态引擎；`evaluate` 返回独立 `mechanism_rules`。
 - Alpha→Beta→Omega、Conjure Blade→Expunger；毒量溢出、零毒催化、Snecko Skull、爆发催化、多段 Vigor、保留成长／Establishment 等回归。
 - Vault 的时间吞噬者第 12 张牌、无实体及诸神黄昏边界用例。
-- 删除固定 50 动作截断，以路径状态去重及三档节点／墙钟预算约束。旧 Java 搜索与 MCTS 对照入口保留。`step`／`sequence` 是离线入口，和实机回放分开。
+- 删除固定 50 动作截断，以路径状态去重及三档节点／墙钟预算约束。现役自动战斗只有 `layered-v1`。`step`／`sequence` 是离线入口，和实机回放分开。
 
 ## 研究依据
 

@@ -30,9 +30,6 @@ struct TurnSearchResult {
     bool memoryLimitHit=false;
     std::string reason;
 };
-TurnSearchResult turnSearch(const sts::BattleContext &root, int maxExpansions, long timeoutMs,
-                            const std::string &profile, bool newTurnDedup=false,
-                            const std::function<bool()> &memoryLimitReached={});
 TurnSearchResult layeredTurnSearch(const sts::BattleContext &root, int maxExpansions, long timeoutMs,
                                    bool tacticalOrdering=true,
                                    const std::function<bool()> &memoryLimitReached={});
