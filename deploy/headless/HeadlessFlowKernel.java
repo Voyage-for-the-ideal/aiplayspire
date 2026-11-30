@@ -167,7 +167,7 @@ public class HeadlessFlowKernel extends GameKernel {
         final int slot;
         final AbstractGameAction panache;
         AbstractGameAction retaliation;
-        Map<String,Object> movement, kill, blockedAttack;
+        Map<String,Object> movement, kill, blockedAttack, lethalHit;
         MeditateWitness(MeditateAction action,List<AbstractCard> selected,AbstractMonster enemy) {
             this.action=action;this.selected=selected;this.enemy=enemy;
             slot=room.monsters.monsters.indexOf(enemy);
@@ -185,7 +185,7 @@ public class HeadlessFlowKernel extends GameKernel {
             return cards.stream().map(c->c.uuid.toString()).toList();
         }
         MeditateTick beforeFrame() {
-            if(kill!=null || AbstractDungeon.getCurrRoom()!=room || GameActionManager.turn!=turn)return null;
+            if(kill!=null || lethalHit!=null || AbstractDungeon.getCurrRoom()!=room || GameActionManager.turn!=turn)return null;
             var manager=AbstractDungeon.actionManager;
             var current=manager.currentAction;
             var queue=current instanceof DamageAction && current.target==player && current.source==enemy
@@ -210,6 +210,14 @@ public class HeadlessFlowKernel extends GameKernel {
                         "hand_after",ids(player.hand.group),"discard_after",ids(player.discardPile.group));
             }
             if(movement==null || !player.stance.ID.equals("Calm") || tick.action()==null || !tick.action().isDone)return;
+            if(tick.action() instanceof DamageAction && tick.action().source==enemy && tick.action().target==player
+                    && tick.hp()>0 && player.currentHealth==0 && tick.enemyHp()>0
+                    && field(tick.action(),"info") instanceof DamageInfo hit && hit.owner==enemy
+                    && hit.type==DamageInfo.DamageType.NORMAL && hit.output>=tick.hp()+tick.block()) {
+                lethalHit=HeadlessInteractionExport.object("monster_id",enemy.id,"monster_hp",tick.enemyHp(),
+                    "damage",hit.output,"player_hp",tick.hp(),"player_block",tick.block());
+                return;
+            }
             if(retaliation==null && tick.action() instanceof DamageAction && tick.action().source==enemy
                     && tick.action().target==player && tick.hp()==player.currentHealth
                     && field(tick.action(),"info") instanceof DamageInfo hit && hit.owner==enemy
@@ -242,6 +250,10 @@ public class HeadlessFlowKernel extends GameKernel {
                 "blocked_attack",kind.equals("thorns")?blockedAttack:null);
         }
         Map<String,Object> finish(Phase phase) {
+            if(lethalHit!=null && movement!=null && phase==Phase.GAME_OVER && player.currentHealth==0
+                    && AbstractDungeon.getCurrRoom()==room && room.phase==AbstractRoom.RoomPhase.COMBAT)
+                return HeadlessInteractionExport.object("schema","headless-meditate-resolution-v1","source_uuid",source.uuid.toString(),
+                    "turn",turn,"movement",movement,"lethal_hit",lethalHit);
             if(kill==null || movement==null || phase!=Phase.REWARD && phase!=Phase.PROCEED
                     || AbstractDungeon.getCurrRoom()!=room || !room.isBattleOver || room.phase!=AbstractRoom.RoomPhase.COMPLETE)
                 return null;

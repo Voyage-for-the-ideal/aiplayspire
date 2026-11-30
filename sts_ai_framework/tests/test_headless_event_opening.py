@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from sts_ai_framework.headless.event_receipts import (
     Stream, _opening_piles, _opening_relic_counters, _opening_snecko_costs,
-    _bandits_pay, _toolbox_offers, _victory_hp, toolbox_event_pick_receipt,
+    _bandits_pay, _event_opening_cards, _opening_tongs_pending, _toolbox_offers,
+    _vampires_hp_cost, _victory_hp, toolbox_event_pick_receipt,
 )
 from sts_ai_framework.models import Card, MonsterState, PlayerState, RelicState
 from sts_ai_framework.tests.test_headless_combat import combat_raw
@@ -26,6 +27,28 @@ def streams():
 
 
 class OpeningRelicsTests(unittest.TestCase):
+    def test_vampires_ceil_after_java_float_multiplication(self):
+        self.assertEqual([_vampires_hp_cost(hp) for hp in (1,2,70,89,90,91,100)],
+                         [0,1,21,27,28,28,31])
+
+    def test_opening_chip_uses_pre_upgrade_hand_only_for_pending_tongs(self):
+        deck=[card('a','Strike_P').model_copy(update={'can_upgrade':True})]
+        player=SimpleNamespace(deck=deck,relics=[relic('Gambling Chip'),relic('WarpedTongs')])
+        visible=SimpleNamespace(hand=deck,draw_pile=[],exhaust_pile=[],discard_pile=[])
+        snapshot={'hand_select_screen_state':{
+            'current_action_state':{'state_class':'savestate.actions.GamblingChipActionState','state':{'notchip':False}},
+            'action_queue':[{'state_class':'savestate.actions.SelectionWarpedTongsActionState','state':{}}]}}
+        ids={r.id for r in player.relics};rng=streams();raw={'combat_receipt':{'rng':rng}}
+        def matches():
+            return _event_opening_cards(player,visible,raw,deck,dict(rng['streams']),False,
+                                        tongs_pending=_opening_tongs_pending(snapshot,ids))
+        self.assertTrue(matches())
+        visible.hand=[deck[0].model_copy(update={'upgrades':1})]
+        self.assertFalse(matches())
+        visible.hand=deck
+        snapshot['hand_select_screen_state']['current_action_state']['state']['notchip']=True
+        self.assertFalse(matches())
+
     def test_combat_exit_checks_meat_threshold_before_burning_blood(self):
         def hp(names, start):
             return _victory_hp([{'id':name} for name in names],{'hp':start,'max_hp':80})

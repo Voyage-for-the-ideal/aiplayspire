@@ -303,7 +303,10 @@ bool sts::useCharacterCard(BattleContext &bc) {
     }
     case CardId::CONCLUDE:allHit(up?16:12);bc.addToBot({[](BattleContext &b){
         if(!b.endTurnQueued) {
-            if(b.headlessRngKnown)b.callEndTurnEarlySequence();
+            if(b.headlessRngKnown && !b.cardQueue.isEmpty()) {
+                b.energyWasted+=b.player.energy;
+                b.callEndTurnEarlySequence();
+            }
             else b.endTurn();
         }
     }});break;
@@ -336,7 +339,10 @@ bool sts::useCharacterCard(BattleContext &bc) {
             if (b.headlessRngKnown && b.player.hasRelic<R::UNCEASING_TOP>()
                     && !b.cards.cardsInHand && b.cardQueue.isEmpty())
                 b.addToBot(Actions::DrawCards(1));
-            b.endTurn();
+            // PressEndTurnButtonAction settles pending autoplay cards without
+            // playing them (e.g. the other two cards from Distilled Chaos).
+            if(b.headlessRngKnown)b.callEndTurnEarlySequence();
+            else b.endTurn();
         }});break;
     case CardId::ALPHA:bc.addToBot(Actions::MakeTempCardInDrawPile(CardInstance(CardId::BETA),1,true));break;
     case CardId::BETA:bc.addToBot(Actions::MakeTempCardInDrawPile(CardInstance(CardId::OMEGA),1,true));break;

@@ -1,6 +1,8 @@
 """Source-specific event receipts. All checks are observational; RNG clones never touch the game."""
 import copy
 import json
+import math
+import struct
 from uuid import UUID
 from ..event_pools import chest_relic_pool
 from ..models import Card
@@ -424,7 +426,7 @@ def _opening_enchiridion(raw,observed,occupied,stream=None,*,powers=None):
     return stream is None or powers[stream.bounded(len(powers))]==observed.id
 
 
-def _event_opening_cards(left,right,raw,deck,expected,paused):
+def _event_opening_cards(left,right,raw,deck,expected,paused,*,tongs_pending=False):
     ids={r.id for r in left.relics}
     prebattle=[]
     if paused and 'Enchiridion' in ids:
@@ -449,7 +451,7 @@ def _event_opening_cards(left,right,raw,deck,expected,paused):
         return (_opening_draw_batches(left,right,None,_predraw_cards(left.relics,False),occupied,expected,ids,
                                       draw_pile=ordered,prebattle=prebattle)
                 and expected==_streams(raw))
-    temporary=_warped_tongs_upgrade(left,right,deck,expected,paused)
+    temporary=_warped_tongs_upgrade(left,right,deck,expected,paused or tongs_pending)
     return (_opening_snecko_costs(left,right,expected,paused) and expected==_streams(raw)
             and _opening_piles(left,right,deck,paused,temporary,prebattle=prebattle))
 
@@ -960,6 +962,12 @@ def _sensory_stone(left,right,a,b,button):
     return True
 
 
+def _vampires_hp_cost(hp):
+    # Java rounds the binary32 literal and the product before MathUtils.ceil.
+    def f32(value):return struct.unpack('!f',struct.pack('!f',value))[0]
+    return min(hp-1,math.ceil(f32(hp*f32(0.3))))
+
+
 def _vampires(left,right,a,b,button):
     if not (_room_context(a,b,'Vampires') and a['phase']==b['phase']=='EVENT'
             and a['roomPhase']==b['roomPhase']=='EVENT' and right.event is not None
@@ -967,8 +975,7 @@ def _vampires(left,right,a,b,button):
             and _controls(right.event)==[(0,True)] and left.potions==right.potions and _streams(a)==_streams(b)):
         return False
     hp=left.player.max_hp
-    # ceil(0.3f * maxHealth), clamped by source for 1/2 max HP.
-    cost=min(hp-1,(3*hp+9)//10)
+    cost=_vampires_hp_cost(hp)
     has_vial=any(r.id=='Blood Vial' for r in left.relics)
     if _controls(left.event)!=list(enumerate([True]*(3 if has_vial else 2))):return False
     if button==0:
@@ -996,6 +1003,18 @@ def _vampires(left,right,a,b,button):
                      c['cost'],c['costForTurn'],c['misc'],c['baseDamage'],c['baseBlock'],c['baseMagicNumber'],c['exhaust'])
                     ==('Bite','ATTACK','SPECIAL','ENEMY',upgraded,bool(upgraded),False,1,1,0,7+upgraded,-1,2+upgraded,False)
                     for c in actual[-5:]))
+
+
+def _opening_tongs_pending(snapshot,relic_ids):
+    # Chip pauses after the opening draw, but before a later Tongs relic
+    # callback settles. Trust only the native continuation's typed queue.
+    hand=snapshot.get('hand_select_screen_state',{})
+    source=hand.get('current_action_state',{})
+    return ({'Gambling Chip','WarpedTongs'}<=relic_ids
+            and source.get('state_class')=='savestate.actions.GamblingChipActionState'
+            and source.get('state',{}).get('notchip') is False
+            and {'state_class':'savestate.actions.SelectionWarpedTongsActionState','state':{}}
+                in hand.get('action_queue',[]))
 
 
 def _event_fight(before,after,a,b,name):
@@ -1056,6 +1075,7 @@ def _event_fight(before,after,a,b,name):
                 and all(m.current_hp==m.max_hp and m.intent=='NONE' for m in right.monsters))
     if b['phase']=='CARD_SELECT' and not after.native_combat_handoff:return False
     if b['phase'] not in ('PLAYER_TURN','CARD_SELECT') and not toolbox:return False
+    tongs_pending=False
     if not toolbox:
         snapshot=HeadlessCombatBridge().observe(b,run_id=after.run_id,sequence=after.sequence).snapshot
         opening_damage=3 if 'Mercury Hourglass' in ids else 0
@@ -1066,12 +1086,13 @@ def _event_fight(before,after,a,b,name):
                                   for x in m['creature']['powers'])
                           for m in snapshot['cur_map_node_state']['monster_data']):
             return False
+        tongs_pending=b['phase']=='CARD_SELECT' and _opening_tongs_pending(snapshot,ids)
     heal=(2*('Blood Vial' in ids)+25*(not sphere and 'Pantograph' in ids)) if 'Mark of the Bloom' not in ids else 0
     if right.player.current_hp!=min(left.player.max_hp,left.player.current_hp+heal):return False
     if toolbox and [(m.current_hp,m.intent) for m in right.monsters]!=[
             (h,_opening_intent(i,ids,True)) for _,h,i in roster]:
         return False
-    return (_event_opening_cards(left,right,b,deck,expected,toolbox)
+    return (_event_opening_cards(left,right,b,deck,expected,toolbox,tongs_pending=tongs_pending)
             and right.relics==_opening_relic_counters(left))
 
 

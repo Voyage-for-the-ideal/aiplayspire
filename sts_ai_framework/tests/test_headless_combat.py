@@ -84,6 +84,29 @@ class SlimeLatchTest(unittest.TestCase):
             altered=copy.deepcopy(raw);mutate(altered)
             self.assertEqual(verdict(altered),'UNVERIFIED')
 
+        # Distilled Chaos commits the exact autoplay prefix before Meditate.
+        potion={'id':'DistilledChaos','empty':False}
+        empty={'id':'Potion Slot','empty':True}
+        attack={'id':'Strike_P','uuid':'attack','timesUpgraded':0}
+        before.snapshot['player_state'].update(potions=[potion])
+        original['player'].update(hand=[],drawPile=[source,attack],potions=[potion],relics=[])
+        before.raw_json=json.dumps(original)
+        raw['combat_receipt']['played_card_uuids']=['attack','played']
+        raw['driver_receipt'].update(method='usePotion',card_uuid=None)
+        raw['player']['potions']=[empty]
+        expected['expected_after']['potions']=[empty['id']]
+        expected['expected_meditate']={'uuid':'played','count':2}
+        plan=CombatPlan(before,'{}',json.dumps(dict(type='POTION',potion_index=0,monster_index=-1)),json.dumps(expected))
+        self.assertEqual(verdict(raw),'APPLIED')
+        for mutate in (
+            lambda row:row['combat_receipt'].update(played_card_uuids=['played','attack']),
+            lambda row:row['combat_receipt'].update(played_card_uuids=['played']),
+            lambda row:row['player'].update(potions=[potion]),
+            lambda row:row['driver_receipt'].update(args=[1,-1]),
+        ):
+            altered=copy.deepcopy(raw);mutate(altered)
+            self.assertEqual(verdict(altered),'UNVERIFIED')
+
     def test_omniscience_scry_accepts_a_short_transformed_draw_pile(self):
         raw={'interaction':{'selection':{'purpose':'omniscience'}},
              'cardSelection':{'options':[{'id':'CutThroughFate','uuid':'cut','timesUpgraded':0}]},
@@ -776,6 +799,65 @@ class MeditateTerminalReceiptTests(unittest.TestCase):
                 lambda d:d['driver_receipt']['meditate_resolution'].update(source_uuid='other')):
             bad=copy.deepcopy(after);mutate(bad)
             self.assertFalse(_meditate_victory(before,bad,['pick'],3))
+
+    def test_defeat_requires_bound_movement_and_lethal_enemy_attack(self):
+        from sts_ai_framework.headless.event_receipts import Stream
+        from sts_ai_framework.headless.interaction import _meditate_defeat, _meditate_movement
+        rng=combat_raw()['combat']['snapshot']['_headless_rng']
+        scope=dict(seed=9,floor=33,act=2,room='MonsterRoomBoss',roomPhase='COMBAT',map=[],history={},observedKeys={})
+        player=dict(hp=21,maxHp=40,gold=0,masterDeck=[],potions=[],hand=[{'uuid':'held'}],
+                    discardPile=[{'uuid':'pick'},{'uuid':'keep'}])
+        foe=dict(id='Champ',hp=50,intentDamage=40,isDying=False,halfDead=False,isEscaping=False)
+        receipt=dict(rng=rng,turn=9,room_class='MonsterRoomBoss',battle_over=False,player_dead=False,
+                     active_monsters=1,played_card_uuids=['meditate'])
+        before=dict(scope,phase='CARD_SELECT',player=player,monsters=[foe],combat_receipt=receipt)
+        actual_rng=copy.deepcopy(rng);end=Stream(rng['streams']['headless']);end.long()
+        actual_rng['streams']['headless']=end.state()
+        witness=dict(schema='headless-meditate-resolution-v1',source_uuid='meditate',turn=9,
+                     movement=_meditate_movement(player,['pick']),
+                     lethal_hit=dict(monster_id='Champ',monster_hp=50,damage=40,player_hp=21,player_block=3))
+        after=dict(scope,phase='GAME_OVER',player=dict(player,hp=0,block=0,stance='Calm'),monsters=[foe],
+                   interaction={'flow':{'terminal':{'outcome':'defeat','heart':False}}},
+                   combat_receipt=dict(receipt,rng=actual_rng,player_dead=True),
+                   driver_receipt=dict(method='chooseGridCard',card_uuid='pick',sequence=3,meditate_resolution=witness))
+        self.assertTrue(_meditate_defeat(before,after,['pick'],3))
+        for mutate in (
+                lambda d:d['driver_receipt'].pop('meditate_resolution'),
+                lambda d:d['driver_receipt'].update(card_uuid='wrong'),
+                lambda d:d['driver_receipt']['meditate_resolution']['lethal_hit'].update(damage=23),
+                lambda d:d['combat_receipt'].update(player_dead=False),
+                lambda d:d['combat_receipt'].update(rng=rng)):
+            bad=copy.deepcopy(after);mutate(bad)
+            self.assertFalse(_meditate_defeat(before,bad,['pick'],3))
+
+
+class HeadbuttRewardReceiptTests(unittest.TestCase):
+    def test_headbutt_terminal_binds_pick_and_victory_cleanup(self):
+        from sts_ai_framework.headless.combat import _headbutt_victory
+        streams=combat_raw()['combat']['snapshot']['_headless_rng']['streams']
+        option={'uuid':'discarded'}
+        scope=dict(seed=12,floor=29,act=2,room='MonsterRoomElite',map=[],history={},observedKeys={})
+        player=dict(hp=81,maxHp=92,gold=10,masterDeck=[],potions=[{'id':'Potion Slot'}],
+                    relics=[{'id':'Burning Blood'},{'id':'FaceOfCleric'}])
+        snapshot=dict(screen_name='GRID',player_state={'card_in_use':{'card_id':'Headbutt'}},
+                      grid_card_select_screen_state={'group_cards':[option],'current_action_state':{
+                          'state_class':'savestate.actions.DiscardPileToTopOfDeckActionState'}})
+        before=dict(scope,phase='CARD_SELECT',roomPhase='COMBAT',runMode={},player=player,
+                    combat={'snapshot':snapshot},cardSelection={'options':[option]},
+                    interaction={'selection':{'purpose':'topdeck'}})
+        after=dict(scope,phase='REWARD',player=dict(player,hp=88,maxHp=93),combat_receipt={'rng':{'streams':streams}},
+                   driver_receipt=dict(method='chooseGridCard',args=[0],sequence=12,card_uuid='discarded'))
+        command=dict(type='GRID_SELECT',card_index=0)
+        predicted=dict(terminal_prediction='victory',expected_after=dict(hp=81,max_hp=92,potions=['Potion Slot']),
+                       expected_master_deck=[],expected_exact_rng=streams,unmodelled_rng=streams)
+        self.assertTrue(_headbutt_victory(before,after,command,predicted,12))
+        for mutate in (
+                lambda d:d['driver_receipt'].update(card_uuid='other'),
+                lambda d:d['player'].update(hp=87),
+                lambda d:d['combat_receipt']['rng']['streams']['ai'].update(counter=90),
+                lambda d:d.update(room='MonsterRoom')):
+            altered=copy.deepcopy(after);mutate(altered)
+            self.assertFalse(_headbutt_victory(before,altered,command,predicted,12))
 
 
 class OmniscienceRewardReceiptTests(unittest.TestCase):

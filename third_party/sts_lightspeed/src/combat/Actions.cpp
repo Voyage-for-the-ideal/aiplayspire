@@ -1187,7 +1187,7 @@ Action Actions::WarcryAction() {
 Action Actions::TimeEaterPlayCardQueueItem(const CardQueueItem &x) {
     return {[=] (BattleContext &bc) {
         auto item = x;
-        item.exhaustOnUse |= bc.curCardQueueItem.card.doesExhaust();
+        item.exhaustOnUse |= (bc.headlessRngKnown ? item.card : bc.curCardQueueItem.card).doesExhaust();
         item.triggerOnUse = false;
         bc.curCardQueueItem = item;
         bc.onAfterUseCard();

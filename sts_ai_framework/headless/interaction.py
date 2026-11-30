@@ -1808,6 +1808,13 @@ def _discovery_with_cleanup(before, after, evidence):
     return dict(streams,card_random=rng.state())==_streams(b)
 
 
+def _meditate_movement(old,targets):
+    hand=[c['uuid'] for c in old['hand']];discard=[c['uuid'] for c in old['discardPile']]
+    moved=targets[:max(0,10-len(hand))]
+    return dict(selected_uuids=targets,hand_before=hand,discard_before=discard,
+                hand_after=hand+moved,discard_after=[u for u in discard if u not in moved])
+
+
 def _meditate_victory(a,b,targets,sequence):
     """Verify the actual move and lethal action observed while the grid drained."""
     old,new=a['player'],b['player']
@@ -1827,11 +1834,7 @@ def _meditate_victory(a,b,targets,sequence):
             or old['masterDeck']!=new['masterDeck'] or any(old[k]!=new[k] for k in ('hp','maxHp','gold'))
             or [(p['id'],p['empty']) for p in old['potions']]!=[(p['id'],p['empty']) for p in new['potions']]):
         return False
-    hand=[c['uuid'] for c in old['hand']];discard=[c['uuid'] for c in old['discardPile']]
-    moved=targets[:max(0,10-len(hand))]
-    if evidence['movement']!=dict(selected_uuids=targets,hand_before=hand,discard_before=discard,
-                                  hand_after=hand+moved,discard_after=[u for u in discard if u not in moved]):
-        return False
+    if evidence['movement']!=_meditate_movement(old,targets):return False
     foe=enemies[0];kill=evidence['kill']
     if (not isinstance(kill,dict) or set(kill)!={'kind','monster_id','monster_hp','monster_block','damage','player_hp','blocked_attack'}
             or (kill['monster_id'],kill['monster_hp'],kill['monster_block'],kill['player_hp'])!=(foe['id'],foe['hp'],foe['block'],old['hp'])
@@ -1859,6 +1862,38 @@ def _meditate_victory(a,b,targets,sequence):
     return False
 
 
+def _meditate_defeat(a,b,targets,sequence):
+    """Accept a lethal attack witnessed after the final Meditate pick, not a bare GAME_OVER."""
+    from .event_receipts import Stream, _streams
+    driver=b['driver_receipt'];old,new=a['player'],b['player']
+    previous,receipt=a['combat_receipt'],b['combat_receipt']
+    evidence=driver.get('meditate_resolution');chosen=targets[-1]
+    enemies=[m for m in a['monsters'] if m['hp']>0 and not m['isDying'] and not m['halfDead'] and not m['isEscaping']]
+    if (not isinstance(evidence,dict) or set(evidence)!={'schema','source_uuid','turn','movement','lethal_hit'}
+            or evidence['schema']!='headless-meditate-resolution-v1' or not previous['played_card_uuids']
+            or evidence['source_uuid']!=previous['played_card_uuids'][-1]
+            or evidence['turn']!=receipt['turn'] or receipt['turn']!=previous['turn']
+            or evidence['movement']!=_meditate_movement(old,targets)
+            or (driver.get('method'),driver.get('sequence'),driver.get('card_uuid'))!=('chooseGridCard',sequence,chosen)
+            or len(enemies)!=1 or a['roomPhase']!=b['roomPhase'] or b['roomPhase']!='COMBAT'
+            or any(a[k]!=b[k] for k in ('seed','floor','act','room','map','history','observedKeys'))
+            or b['interaction']['flow']['terminal']!={'outcome':'defeat','heart':False}
+            or (receipt['battle_over'],receipt['player_dead'],receipt['active_monsters'])!=(False,True,1)
+            or receipt['room_class']!=previous['room_class']
+            or receipt['played_card_uuids']!=previous['played_card_uuids']
+            or not old['hp']>0 or new['hp']!=0 or new['block']!=0 or new['stance']!='Calm'
+            or any(old[k]!=new[k] for k in ('masterDeck','maxHp','gold','potions'))):return False
+    foe=enemies[0];hit=evidence['lethal_hit']
+    if (not isinstance(hit,dict) or set(hit)!={'monster_id','monster_hp','damage','player_hp','player_block'}
+            or (hit['monster_id'],hit['monster_hp'],hit['player_hp'])!=(foe['id'],foe['hp'],old['hp'])
+            or [(m['id'],m['hp']) for m in a['monsters']]!=[(m['id'],m['hp']) for m in b['monsters']]
+            or type(hit['player_block']) is not int or type(hit['damage']) is not int
+            or not 0<=hit['player_block'] or not hit['player_hp']+hit['player_block']<=hit['damage']<=foe['intentDamage']):
+        return False
+    streams=_streams(a);headless=Stream(streams['headless']);headless.long()  # end-turn hand triggers
+    return dict(streams,headless=headless.state())==_streams(b)
+
+
 def _meditate_finished(before, after, targets):
     a,b=json.loads(before.raw_json),json.loads(after.raw_json)
     old=a['player'];new=b['player']
@@ -1867,6 +1902,9 @@ def _meditate_finished(before, after, targets):
         return False
     if b['phase'] in ('PROCEED','REWARD'):
         try:return _meditate_victory(a,b,targets,after.sequence)
+        except (KeyError,TypeError,ValueError):return False
+    if b['phase']=='GAME_OVER':
+        try:return _meditate_defeat(a,b,targets,after.sequence)
         except (KeyError,TypeError,ValueError):return False
     room_keys=('floor','act','room','roomPhase','map')
     # MeditateAction moves only the chosen instances into the hand, retaining

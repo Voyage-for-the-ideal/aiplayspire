@@ -165,6 +165,18 @@ class HeadlessRelease2CombatTests(unittest.TestCase):
         self.assertEqual(result["expected_after"]["monsters"][0]["hp"], 44)
         self.assertEqual(result["expected_card_uuids"]["discard_pile"], [str(UUID(int=i)) for i in (103, 102, 101)])
 
+    def test_distilled_chaos_vault_settles_remaining_cards_without_playing_them(self):
+        self.p['chosen_class_name']='WATCHER'
+        self.p['potions'][0].update(id='DistilledChaos')
+        self.p['hand']=[]
+        self.p['draw_pile']=[card('Defend_P',i) for i in range(100,106)]+[
+            card('TalkToTheHand',106),card('Tantrum',107),card('Vault',108,3)]
+        r=self.predict('POTION',potion_index=0,monster_index=-1)
+        self.assertEqual(r['expected_after']['turn'],self.s['turn']+1)
+        self.assertEqual(r['expected_after']['monsters'][0]['hp'],self.ms[0]['creature']['current_health'])
+        self.assertEqual(r['expected_card_uuids']['exhaust_pile'],[str(UUID(int=i)) for i in (108,106)])
+        self.assertIn(str(UUID(int=107)),r['expected_card_uuids']['hand']+r['expected_card_uuids']['draw_pile'])
+
     def test_essence_of_darkness_evoke_uses_hp_after_previous_evoke(self):
         self.p["chosen_class_name"] = "DEFECT"
         self.p["potions"][0].update(id="EssenceOfDarkness")

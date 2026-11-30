@@ -98,6 +98,21 @@ class PriorityMonsterNativeTests(unittest.TestCase):
         r = self.worker.execute({'operation':'fingerprint','snapshot':s}, 1000)
         self.assertFalse(r['supported'], r)
 
+    def test_curiosity_does_not_apply_after_panache_downs_awakened_one(self):
+        from .test_headless_batch160_release2 import card
+        s,m=awakened()
+        p=s['player_state']
+        p['chosen_class_name']='DEFECT'
+        p['hand']=[card('Creative AI',101,3)]
+        p['creature']['powers']=[{'power_id':'Panache','amount':1,'_private':{'PanachePower.damage':10}}]
+        m['creature']['powers'].append({'power_id':'Strength','amount':4})
+        for hp,expected in ((9,(0,True,4)),(11,(1,False,5))):
+            with self.subTest(hp=hp):
+                m['creature']['current_health']=hp
+                r=self.execute(s,{'type':'CARD','card_index':0,'monster_index':-1})
+                row=self.monster(r['expected_native_key'])
+                self.assertEqual((row[2],row[6],row[22]),expected)
+
     def test_awakened_rebirth_preserves_marker_removal_and_first_second_form_roll(self):
         s, m = awakened()
         m['creature']['current_health'] = 4

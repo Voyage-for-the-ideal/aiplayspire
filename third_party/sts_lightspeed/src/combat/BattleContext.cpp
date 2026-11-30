@@ -2545,8 +2545,14 @@ void BattleContext::onUsePowerCard() {
 
     if(headlessRngKnown)for(int i=0;i<monsters.monsterCount;++i) {
         auto &m=monsters.arr[i];
-        if(m.id==MonsterId::AWAKENED_ONE && m.isTargetable() && m.hasStatus<MS::CURIOSITY>())
-            addToBot(Actions::BuffEnemy<MS::STRENGTH>(i,m.getStatus<MS::CURIOSITY>()));
+        if(m.id==MonsterId::AWAKENED_ONE && m.isTargetable() && m.hasStatus<MS::CURIOSITY>()) {
+            const auto amount=m.getStatus<MS::CURIOSITY>();
+            // Panache/Storm may down phase one before ApplyPowerAction runs.
+            addToBot({[i,amount](BattleContext &b){
+                auto &target=b.monsters.arr[i];
+                if(target.isTargetable())target.buff<MS::STRENGTH>(amount);
+            }});
+        }
     }
 }
 
@@ -2653,7 +2659,7 @@ void BattleContext::onAfterUseCard() {
         return;
     }
 
-    if (player.hasStatus<PS::REBOUND>() && c.getId() != CardId::REBOUND) {
+    if ((!headlessRngKnown || item.triggerOnUse) && player.hasStatus<PS::REBOUND>() && c.getId() != CardId::REBOUND) {
         if (player.getStatus<PS::REBOUND>() == 1) {
             rebound = true;
             player.setHasStatus<PS::REBOUND>(false);

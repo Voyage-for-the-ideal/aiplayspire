@@ -1124,6 +1124,36 @@ def _omniscience_victory(before, after, command, predicted, sequence):
         (c['id'],c['upgrades'],c['cost'],c['turn_cost']) for c in predicted['expected_master_deck']]
 
 
+def _headbutt_victory(before,after,command,predicted,sequence):
+    """Rewards erased the grid and combat history; bind the pick before cleanup."""
+    from .event_receipts import _victory_hp
+    if (not is_headbutt_selection(before) or before['interaction']['selection']['purpose']!='topdeck'
+            or command['type']!='GRID_SELECT' or predicted.get('terminal_prediction')!='victory'
+            or after['phase']!='REWARD' or before['roomPhase']!='COMBAT'
+            or any(before[k]!=after[k] for k in ('seed','floor','act','room','map','history','observedKeys'))
+            or any(before['runMode'].get(k) for k in ('is_trial','is_endless'))):return False
+    idx=command['card_index'];options=before['cardSelection']['options']
+    if not 0<=idx<len(options):return False
+    native=before['combat']['snapshot'];uid=options[idx]['uuid']
+    driver=after['driver_receipt']
+    if (native['player_state']['card_in_use']['card_id']!='Headbutt'
+            or native['grid_card_select_screen_state']['group_cards'][idx]['uuid']!=uid
+            or (driver.get('method'),driver.get('args'),driver.get('sequence'),driver.get('card_uuid'))
+                !=('chooseGridCard',[idx],sequence,uid)):return False
+    old,new=before['player'],after['player'];forecast=predicted['expected_after']
+    relics=old['relics'];ids={r['id'] for r in relics};cleric=int('FaceOfCleric' in ids)
+    hp=_victory_hp(relics,forecast,predicted.get('expected_self_repair',0))
+    hp+=cleric*('Mark of the Bloom' not in ids)
+    if ((new['hp'],new['maxHp'],new['gold'])!=(hp,forecast['max_hp']+cleric,old['gold'])
+            or [p['id'] for p in new['potions']]!=forecast['potions']
+            or old['masterDeck']!=new['masterDeck']
+            or [(c['id'],c['timesUpgraded'],c['cost'],c['costForTurn']) for c in new['masterDeck']]
+              !=[(c['id'],c['upgrades'],c['cost'],c['turn_cost']) for c in predicted['expected_master_deck']]):return False
+    rng=after['combat_receipt']['rng']['streams'];exact=predicted['expected_exact_rng'];extra=predicted['unmodelled_rng']
+    return (all(rng[k]==exact[k] for k in ('ai','card_random','headless','monster_hp','shuffle','misc'))
+            and all(rng[k]==extra[k] for k in ('monster','map','event','merchant')))
+
+
 def _menu_picker_match(plan, raw, predicted):
     """Bind a menu-routed picker to its predicted options and stable public state."""
     target=predicted['expected_menu_picker']; view=raw.get('cardSelection',{})
@@ -1205,6 +1235,7 @@ def _scry_picker_match(plan, raw, predicted):
 
 def _meditate_picker_match(plan, after, original, raw, command, predicted):
     method=command['type']
+    autoplay=None
     if method=='CARD':
         index=command['card_index']
         source=plan.before.snapshot['player_state']['hand'][index]
@@ -1223,13 +1254,25 @@ def _meditate_picker_match(plan, after, original, raw, command, predicted):
                    if c['uuid']==evidence.get('uuid') and c['id']=='Meditate'),None)
         if card is None:return False
         driver_args=('endTurn',[],None)
+    elif method=='POTION':
+        idx=command['potion_index'];player=original['player'];evidence=predicted.get('expected_meditate')
+        if (not 0<=idx<len(player['potions']) or player['potions'][idx]['id']!='DistilledChaos'
+                or raw['player']['potions'][idx]['empty'] is not True or not isinstance(evidence,dict)):
+            return False
+        limit=6 if any(r['id']=='SacredBark' for r in player['relics']) else 3
+        top=player['drawPile'][::-1][:limit]
+        position=next((i for i,c in enumerate(top) if c['uuid']==evidence.get('uuid') and c['id']=='Meditate'),None)
+        if position is None:return False
+        card=top[position];autoplay=[c['uuid'] for c in top[:position+1]]
+        if evidence!={'uuid':card['uuid'],'count':1+int(card['timesUpgraded']>0)}:return False
+        driver_args=('usePotion',[idx,command['monster_index']],None)
     else:return False
     receipt=raw['combat_receipt']
     previous=original['combat_receipt']
     driver=raw['driver_receipt']
     if ((driver.get('method'),driver.get('args'),driver.get('card_uuid'))!=driver_args
             or driver.get('sequence')!=after.sequence):return False
-    if (receipt['played_card_uuids']!=previous['played_card_uuids']+[card['uuid']]
+    if (receipt['played_card_uuids']!=previous['played_card_uuids']+(autoplay or [card['uuid']])
             or receipt['room_class']!=previous['room_class'] or receipt['battle_over'] is not False):return False
     count=1+int(card['timesUpgraded']>0)
     controls=raw['interaction']['selection'];view=raw['cardSelection']
@@ -1271,7 +1314,8 @@ def verify_combat_effect(plan, after, fingerprint):
                     if (raw['player']['masterDeck']!=original['player']['masterDeck']
                             or state.player.current_hp!=_victory_hp(original['player']['relics'],forecast)
                             or state.player.max_hp!=forecast['max_hp']):return 'UNVERIFIED'
-                elif not _omniscience_victory(original,raw,command,predicted,after.sequence):return 'UNVERIFIED'
+                elif not (_headbutt_victory(original,raw,command,predicted,after.sequence)
+                          or _omniscience_victory(original,raw,command,predicted,after.sequence)):return 'UNVERIFIED'
             except (KeyError,TypeError,ValueError):return 'UNVERIFIED'
         receipt = raw.get("combat_receipt", {})
         if (before.floor, before.act, before.character) != (state.floor, state.act, state.character): return "REJECTED"
