@@ -2,7 +2,9 @@
 
 **三个战斗 Mod，一个游戏进程。** 把发布 ZIP 中的 `SaveStateMod.jar`、`LudicrousSpeed.jar`、`BattleAiMod.jar` 放进游戏的 mods 目录，替换旧版本，避免同一个 Mod 出现两次。用 ModTheSpire 启动，勾选这三个 Mod 和基础依赖 BaseMod、StSLib。单独自动战斗不依赖 CommunicationMod；需要非战斗 Python agent 的玩家仍可另外安装它。
 
-- 进战斗后用 **Start Steve** 启动，再点一次交回手动操作。Mod 选项支持自动开始和搜索档位。
+- **从 2.x 升级到 BattleAiMod 3.0.0**：退出游戏和 ModTheSpire，覆盖游戏 `mods` 目录中同名的 `BattleAiMod.jar`。已装好配套 Mod 时，只换这一个 JAR；存档和已有 Mod 设置保留。
+- 仍用 ModTheSpire 启动游戏。进战斗后点 **Start Steve** 开始，再点一次交回手动操作。想进战斗就自动开始，在 Battle Ai Mod 设置中勾选 **Auto-Start AI on Battle**。
+- 战斗统一用 `layered-v1`。**Search Profile** 还可选 `FAST`、`BALANCED`、`DEEP`，它们只调整搜索预算。旧启动参数 `-Dbattleai.searchPolicy=...` 和 `-Dbattleai.dedupMode=...` 已不再生效，可以从启动脚本移除。
 - SaveStateMod 读取真实状态，BattleAiMod 在后台通过 JNI 调用 JAR 内的 C++ 模拟器，LudicrousSpeed 在游戏线程执行动作。玩家无需安装 Python、C++ 编译器、启动服务或配置端口。
 - 原生库会按内容哈希解压到当前用户目录下的 `.aiplayspire/native` 缓存。此包适用于 **64 位 Windows JVM**；Linux 采集走 worker，不加载 Windows DLL。
 - 遇到未支持状态、命令前提改变或结果失配，停止本场自动战斗；可查看游戏工作目录里的 `battle-native-diagnostics`。下次仍可主动开启。JNI 与游戏同进程，原生访问违规可能导致游戏退出，不具备子进程崩溃隔离。

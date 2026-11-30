@@ -8,7 +8,7 @@
     <version>3.0.0</version>
     <packaging>jar</packaging>
     <name>Battle Ai Mod</name>
-    <description>In-process layered-v1 combat search for Windows x64. Start Steve runs the shared C++ simulator through JNI and executes guarded commands in the live game. No search server or external gateway.</description>
+    <description>Automatic combat for Windows x64. Use Start Steve in battle, or enable Auto-Start AI on Battle in the mod settings. The embedded C++ engine uses layered-v1 via JNI. FAST, BALANCED and DEEP change the search budget, not the algorithm. No external search server is required.</description>
 
     <!-- 1.6 adds optional loopback native-backend readiness, guarded commands, and replay projections. -->
     <properties>
