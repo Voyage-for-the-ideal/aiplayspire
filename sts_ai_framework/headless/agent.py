@@ -15,6 +15,7 @@ from battle_engine.worker import Worker
 from selectcard.src.value_rules import ValueRule
 from .collection import EpisodeWriter, validate_episode
 from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection
+from .combat_search_config import configured_search_options, read_combat_search, verify_configured_limit
 from .interaction import IroncladInteractionBridge, verify_effect
 from .layout import module_path, runtime_files
 from .policy import HeadlessValuePolicy
@@ -136,16 +137,6 @@ def check_decision_progress(policy, run, raw, seen):
         raise ValueError('Repeated identical decision without gameplay progress')
 
 
-def read_combat_search(path):
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    if set(cfg)!={"search_profile","search_policy","max_expansions","timeout_ms"}:
-        raise ValueError("Unexpected combat-search.json settings")
-    if cfg["search_policy"] not in TURN_POLICIES or cfg["search_profile"] not in ("FAST","BALANCED","DEEP"):
-        raise ValueError("Invalid combat search policy/profile")
-    for key,lo,hi in (("max_expansions",1,1000000),("timeout_ms",0 if cfg["search_policy"]=="legacy" else 1,90000)):
-        if type(cfg[key]) is not int or not lo<=cfg[key]<=hi: raise ValueError("Invalid combat "+key)
-    return cfg
-
 def reusable_segment_step(snapshot, fingerprint, step):
     from battle_engine.state import context, projection
     if not snapshot or snapshot.get("is_screen_up") or not fingerprint.get("supported"): return False
@@ -224,6 +215,8 @@ class HeadlessCollector:
             if experiment_arm is None and combat_search != self.runtime_search["search_policy"]:
                 raise ValueError("CLI policy differs from frozen combat-search.json")
             self.search_profile = self.runtime_search["search_profile"]
+            if "lane_memory_soft_limit_bytes" in self.runtime_search and segment_length != 1:
+                raise ValueError("A configured memory guard requires single-action search")
             self.runtime_hashes[search_path.name] = hashlib.sha256(search_path.read_bytes()).hexdigest()
         if experiment_arm is not None:
             self.runtime_search = experiment_search(experiment_arm)
@@ -292,6 +285,8 @@ class HeadlessCollector:
                         request["search_policy"] = self.combat_search
                     if self.segment_length != 1: request["segment_length"] = self.segment_length
                     if self.dedup_mode != "default": request["dedup_mode"] = self.dedup_mode
+                    search_options = configured_search_options(self.runtime_search)
+                    request.update(search_options)
                     if self.experiment_arm is not None:
                         request.update(self.runtime_search, operation="search")
                         search_started = time.monotonic()
@@ -305,6 +300,7 @@ class HeadlessCollector:
                     else:
                         native = require(cpp.execute(request, timeout, check_cancel=lambda: check_permits(self.root))
                                          if timeout==0 else cpp.execute(request, timeout))
+                        verify_configured_limit(native, search_options)
                         suffix = list(native.pop("continuations", []))
                     context["prediction"] = native
                     plan = combat.prepare(before, native)
