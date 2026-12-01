@@ -231,6 +231,12 @@ def _dead_search(left,right,a,b,streams):
             and right.player==player)
 
 
+def _combat_opening_heal(ids, *, boss=False):
+    if 'Mark of the Bloom' in ids:return 0
+    amounts=(2*('Blood Vial' in ids),25*(boss and 'Pantograph' in ids))
+    return sum(amount*3//2 if 'Magic Flower' in ids else amount for amount in amounts)
+
+
 def _bandits(before,after,a,b):
     left,right=before.state,after.state
     toolbox=b['phase']=='CARD_PICK' and b['interaction'].get('card_reward',{}).get('source_action')=='ChooseOneColorless'
@@ -269,7 +275,7 @@ def _bandits(before,after,a,b):
     if ([(m.id,m.max_hp,m.intent) for m in right.monsters]!=[
             (i,h,_opening_intent(intent,ids,toolbox)) for i,h,intent in roster]
             or any(m.current_hp!=(1 if lament else m.max_hp)-damage for m in right.monsters)):return False
-    healed=2 if 'Blood Vial' in ids and 'Mark of the Bloom' not in ids else 0
+    healed=_combat_opening_heal(ids)
     # The ordinary EventRoom isn't marked elite and contains no bosses.
     energy=3+len(ids & {'Ectoplasm','Cursed Key','Coffee Dripper','Fusion Hammer','Sozu','Runic Dome',
                           'Velvet Choker',"Philosopher's Stone",'Busted Crown','Mark of Pain'})
@@ -370,7 +376,7 @@ def _dead_adventurer_fight(before,after,a,b):
         orbs=b['combat']['snapshot']['player_state']['orbs']
         if not orbs or orbs[0]!={'lookup_key':'Plasma','evoke_amount':2,'passive_amount':1}:return False
         energy+=1
-    heal=2 if 'Blood Vial' in ids and 'Mark of the Bloom' not in ids else 0
+    heal=_combat_opening_heal(ids)
     return (right.relics==_opening_relic_counters(left)
             and right.player==left.player.model_copy(update={
                 'current_hp':min(left.player.max_hp,left.player.current_hp+heal),
@@ -1087,7 +1093,7 @@ def _event_fight(before,after,a,b,name):
                           for m in snapshot['cur_map_node_state']['monster_data']):
             return False
         tongs_pending=b['phase']=='CARD_SELECT' and _opening_tongs_pending(snapshot,ids)
-    heal=(2*('Blood Vial' in ids)+25*(not sphere and 'Pantograph' in ids)) if 'Mark of the Bloom' not in ids else 0
+    heal=_combat_opening_heal(ids,boss=not sphere)
     if right.player.current_hp!=min(left.player.max_hp,left.player.current_hp+heal):return False
     if toolbox and [(m.current_hp,m.intent) for m in right.monsters]!=[
             (h,_opening_intent(i,ids,True)) for _,h,i in roster]:
@@ -1137,7 +1143,7 @@ def _colosseum_slavers(before,after,a,b):
     if not toolbox:
         snapshot=HeadlessCombatBridge().observe(b,run_id=after.run_id,sequence=after.sequence).snapshot
         if snapshot is None or snapshot['turn']!=1 or snapshot['_headless_rng']!=receipt['rng']:return False
-    healed=2 if 'Blood Vial' in ids and 'Mark of the Bloom' not in ids else 0
+    healed=_combat_opening_heal(ids)
     if right.player.current_hp!=min(left.player.max_hp,left.player.current_hp+healed):return False
     return _event_opening_cards(left,right,b,deck,expected,toolbox)
 
@@ -1537,6 +1543,23 @@ def _mind_bloom_ward(before, after):
 def _verify(before,after,button):
     left,right=before.state,after.state;e=left.event
     key=(e.id,e.class_name,e.phase,button)
+    if key==('Liars Game','Sssserpent','AGREE',0):
+        relics=list(left.relics)
+        ward=next((i for i,r in enumerate(relics) if r.id=='Omamori' and r.counter>0),None)
+        if ward is not None:
+            a,b=json.loads(before.raw_json),json.loads(after.raw_json)
+            event=right.event
+            ids={r.id for r in relics}
+            gold=(150 if left.ascension_level>=15 else 175) if 'Ectoplasm' not in ids else 0
+            heal=5 if gold and 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids else 0
+            relics[ward]=relics[ward].model_copy(update={'counter':relics[ward].counter-1})
+            return (_room_context(a,b,'Sssserpent') and a['phase']==b['phase']=='EVENT'
+                    and a['roomPhase']==b['roomPhase']=='EVENT' and _streams(a)==_streams(b)
+                    and event is not None and (event.id,event.class_name,event.phase)==('Liars Game','Sssserpent','COMPLETE')
+                    and _controls(event)==[(0,True)] and right.potions==left.potions
+                    and a['player']['masterDeck']==b['player']['masterDeck']
+                    and right.relics==relics and right.player==left.player.model_copy(update={
+                        'gold':left.player.gold+gold,'current_hp':min(left.player.max_hp,left.player.current_hp+heal)}))
     if key == ('MindBloom', 'MindBloom', 'INTRO', 2) and left.floor % 50 > 40:
         return _mind_bloom_ward(before, after)
     end=right.event.phase if right.event else None

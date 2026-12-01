@@ -32,6 +32,7 @@ bool sts::headlessSingleHandEligible(CardSelectTask task, const CardInstance &ca
             return card.getType()==CardType::ATTACK || card.getType()==CardType::POWER;
         case CardSelectTask::TRUE_GRIT_HAND:
         case CardSelectTask::BURNING_PACT_HAND:
+        case CardSelectTask::RECYCLE_HAND:
         case CardSelectTask::FORETHOUGHT_HAND:
         case CardSelectTask::NIGHTMARE_HAND:
             return true;
@@ -224,6 +225,11 @@ void sts::applyCharacterSelection(BattleContext &b,int option) {
         }
         for(auto &v:s.hiddenHand)b.cards.moveToHand(v);
         if(s.cardSelectTask==CardSelectTask::TRUE_GRIT_HAND || s.cardSelectTask==CardSelectTask::BURNING_PACT_HAND)b.triggerAndMoveToExhaustPile(c);
+        if(s.cardSelectTask==CardSelectTask::RECYCLE_HAND) {
+            const int energy=c.costForTurn==-1?b.player.energy:std::max(0,int(c.costForTurn));
+            if(energy>0)b.addToTop(Actions::GainEnergy(energy));
+            b.triggerAndMoveToExhaustPile(c);
+        }
         if(s.cardSelectTask==CardSelectTask::DUAL_WIELD_HAND) {
             // With an actual choice, Java does not return the original: it
             // creates amount+1 fresh stat-equivalent copies after restoring

@@ -1294,7 +1294,8 @@ Action Actions::RecycleCardSelectAction() {
         if (bc.cards.cardsInHand == 1) {
             bc.chooseRecycleCard(0);
         } else {
-            bc.openSimpleCardSelectScreen(CardSelectTask::RECYCLE, 1);
+            if(bc.headlessRngKnown)openCharacterSelection(bc,CardSelectTask::RECYCLE_HAND,1);
+            else bc.openSimpleCardSelectScreen(CardSelectTask::RECYCLE, 1);
         }
     }};
 }

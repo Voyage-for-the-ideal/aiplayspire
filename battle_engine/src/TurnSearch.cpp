@@ -212,6 +212,8 @@ Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
         p.haveUsedNecronomiconThisTurn,p.combustHpLoss,p.devaFormEnergyPerTurn,p.echoFormCardsDoubled,p.panacheCounter,p.bomb1,p.bomb2,p.bomb3,
         p.cardsPlayedThisTurn,p.attacksPlayedThisTurn,p.skillsPlayedThisTurn,p.orangePelletsCardTypesPlayed.to_ulong(),p.cardsDiscardedThisTurn,b.headlessRngKnown?p.omamoriCounter:0,p.timesDamagedThisCombat,p.lastDamageTaken,p.lightningChanneled,p.frostChanneled,p.hasStatus<PS::SURROUNDED>()?p.lastTargetedMonster:0}));
     if(logical && p.hasStatus<PS::SURROUNDED>() && p.lastTargetedMonster>=0 && p.lastTargetedMonster<5)out.back().back()=sourceOrder->at(p.lastTargetedMonster);
+    if(b.headlessRngKnown && p.hasRelic<R::ART_OF_WAR>())
+        out.back().push_back(Json::array({p.artOfWarGainEnergyNext,p.artOfWarFirstTurn}));
     // These powers are represented solely by status bits in Player::buff().
     // The Java importer also writes their sentinel -1 amount into statusMap.
     for(const auto &[k,v]:p.statusMap) {

@@ -779,9 +779,11 @@ void Player::applyAtEndOfRoundPowers() {
 void Player::applyStartOfTurnRelics(BattleContext &bc) {
     //****** Player relics atTurnStart ******
     if (hasRelic<R::ART_OF_WAR>()) {
-        if (attacksPlayedThisTurn == 0) {
+        if (bc.headlessRngKnown ? (artOfWarGainEnergyNext && !artOfWarFirstTurn) : attacksPlayedThisTurn == 0) {
             bc.addToBot(Actions::GainEnergy(1));
         }
+        artOfWarFirstTurn = false;
+        artOfWarGainEnergyNext = true;
     }
 
     if (hasRelic<R::BRIMSTONE>()) {

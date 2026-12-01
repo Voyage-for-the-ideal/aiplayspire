@@ -133,9 +133,9 @@ Json convertPowers(const Json &powers,bool player,const std::string &owner="",bo
             // by its private latch below, and participates in the native key.
             continue;
         }
-        if(!player && owner=="AwakenedOne" && id=="Regenerate") {
+        if(!player && id=="Regenerate" && (headless || owner=="AwakenedOne")) {
             const auto &amount=p.at("amount");
-            require(amount.is_number_integer() && amount>0,"invalid_awakened_regenerate");
+            require(amount.is_number_integer() && amount>0 && amount<=127,"invalid_monster_regenerate");
             id="Regeneration";  // The native REGEN already heals each turn without decrement.
         }
         if(headless && !player && id=="Compulsive") {
@@ -160,16 +160,24 @@ Json convertPowers(const Json &powers,bool player,const std::string &owner="",bo
         static const std::set<std::string> extra={"Combust","Echo Form","Panache","TheBomb","Stasis"};
         const bool mappedCombust=headless && player && id=="Combust";
         const bool mappedPanache=headless && player && id=="Panache";
-        require(!extra.count(id) || mappedCombust || mappedPanache,"power_private_state:"+id);
+        const bool mappedEcho=headless && player && id=="Echo Form";
+        require(!extra.count(id) || mappedCombust || mappedPanache || mappedEcho,"power_private_state:"+id);
         Json q=p; q["id"]=id;
+        if(mappedEcho) {
+            require(p.contains("_private") && p.at("_private").is_object()
+                    && p.at("_private").contains("EchoPower.cardsDoubledThisTurn"),"power_private_state:"+id);
+            const auto &n=p.at("_private").at("EchoPower.cardsDoubledThisTurn");
+            require(n.is_number_integer() && n>=0 && n<=127,"invalid_echo_double_count");
+            q["misc"]=n;
+        }
         if(mappedPanache) {
             const auto &damage=p.at("_private").at("PanachePower.damage");
             require(damage.is_number_integer() && damage>0 && damage<=32767 && p.at("amount").is_number_integer()
                 && p.at("amount")>=1 && p.at("amount")<=5,"invalid_panache_state");
             q["damage"]=damage;
         }
-        if(headless && player && id=="WrathNextTurnPower") {
-            require(p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_wrath_next_turn_marker");
+        if(headless && player && (id=="WrathNextTurnPower" || id=="EndTurnDeath")) {
+            require(p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_next_turn_marker:"+id);
             // A source marker with no numeric strength. Native stores its
             // presence as 1; the status bit still binds creation/removal.
             q["amount"]=1;
@@ -742,6 +750,13 @@ Imported importSnapshot(const Json &s) {
         // Prismatic Shard gives non-Defect characters orb slots and history.
         bc.player.lightningChanneled=lightning;
         bc.player.frostChanneled=frost;
+        for(const auto &relic:p.at("relics")) if(relic.at("relic_id")=="Art of War") {
+            const auto &fields=relic.at("_private");
+            const auto &gain=fields.at("ArtOfWar.gainEnergyNext"), &first=fields.at("ArtOfWar.firstTurn");
+            require(gain.is_boolean() && first.is_boolean(),"invalid_art_of_war_latches");
+            bc.player.artOfWarGainEnergyNext=gain.get<bool>();
+            bc.player.artOfWarFirstTurn=first.get<bool>();
+        }
         for(const auto &relic:p.at("relics")) if(relic.at("relic_id")=="Pen Nib") {
             const auto &counter=relic.at("counter");
             require(counter.is_number_integer() && counter.get<int>()>=0 && counter.get<int>()<=9,"invalid_pen_nib_counter");

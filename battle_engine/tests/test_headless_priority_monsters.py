@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 from battle_engine.worker import Worker
-from sts_ai_framework.headless.combat import _private_invariants, _private_match
+from sts_ai_framework.headless.combat import _bronze_progress, _private_invariants, _private_match
 from sts_ai_framework.headless.state import HeadlessContractError
 from sts_ai_framework.tests.test_headless_combat import combat_raw
 
@@ -37,6 +37,31 @@ def awakened():
 
 
 class PriorityMonsterInvariantsTests(unittest.TestCase):
+    def test_collector_ignores_animation_only(self):
+        s, m = snapshot('TheCollector', 1, 'ATTACK',
+                        {'TheCollector.fireTimer':0.07, 'TheCollector.turnCount':1})
+        original = _private_invariants(s)
+        m['_private']['TheCollector.fireTimer'] = 0.03
+        self.assertTrue(_private_match(original, s))
+        m['_private']['TheCollector.turnCount'] = 2
+        self.assertFalse(_private_match(original, s))
+
+    def test_bronze_birth_binds_move_counter_slots_and_stasis_latch(self):
+        s, m = snapshot('BronzeAutomaton', 4, 'UNKNOWN', {'BronzeAutomaton.numTurns':0})
+        s2 = copy.deepcopy(s)
+        rows = s2['cur_map_node_state']['monster_data']
+        rows[0].update(next_move=1,move_history=[4,1],_private={'BronzeAutomaton.numTurns':1})
+        def orb(i, move):
+            return {'creature':{'id':'BronzeOrb'},'next_move':move,'move_history':[move],
+                    '_private':{'BronzeOrb.count':i,'BronzeOrb.usedStasis':move==3}}
+        rows.insert(0,orb(0,3));rows.append(orb(1,1))
+        self.assertEqual(_bronze_progress(s,s2),(True,True))
+        rows[0]['_private']['BronzeOrb.usedStasis'] = False
+        self.assertEqual(_bronze_progress(s,s2),(False,False))
+        rows[0]['_private']['BronzeOrb.usedStasis'] = True
+        rows[1]['_private']['BronzeAutomaton.numTurns'] = 2
+        self.assertEqual(_bronze_progress(s,s2),(False,False))
+
     def test_maw_dynamic_fields_are_not_frozen_but_source_constants_are(self):
         s, m = maw()
         before = _private_invariants(s)
@@ -97,6 +122,46 @@ class PriorityMonsterNativeTests(unittest.TestCase):
         m['creature']['powers'][1]['amount'] = 1
         r = self.worker.execute({'operation':'fingerprint','snapshot':s}, 1000)
         self.assertFalse(r['supported'], r)
+
+    def test_burning_giant_head_accepts_monster_regenerate(self):
+        s, m = snapshot('GiantHead', 1, 'ATTACK', {'GiantHead.count':4,'GiantHead.startingDeathDmg':40},
+                        [{'power_id':'Regenerate','amount':7}])
+        self.assertEqual(self.monster(self.execute(s)['native_key'])[20], 7)
+        m['creature']['powers'][0]['amount'] = -1
+        self.assertFalse(self.worker.execute({'operation':'fingerprint','snapshot':s},1000)['supported'])
+
+    def test_time_warp_zero_is_present_and_counts_the_first_card(self):
+        s, _ = snapshot('TimeEater', 1, 'ATTACK', {}, [{'power_id':'Time Warp','amount':0}])
+        initial = self.monster(self.execute(s)['native_key'])
+        result = self.execute(s, {'type':'CARD','card_index':0,'monster_index':0})
+        after = self.monster(result['expected_native_key'])
+        self.assertNotEqual(initial[10],0)
+        self.assertEqual(after[10],initial[10])
+        self.assertEqual((initial[25],after[25]),(0,1))
+
+    def test_recycle_prediction_owns_the_pending_card_and_hand_options(self):
+        from .test_headless_batch160_release2 import card
+        s= combat_raw('DEFECT')['combat']['snapshot']
+        s['player_state']['hand']=[card('Recycle',101),card('Strike_B',102),card('Defend_B',103)]
+        p=self.execute(s,{'type':'CARD','card_index':0,'monster_index':-1})
+        self.assertEqual(p['expected_screen'],'HAND_SELECT')
+        self.assertEqual(p['expected_selection']['pending_card']['id'],'Recycle')
+        self.assertEqual(p['expected_selection']['remaining'],
+                         [c['uuid'] for c in s['player_state']['hand'][1:]])
+
+    def test_equilibrium_excludes_retained_cards_from_ethereal_shuffle(self):
+        from .test_headless_batch160_release2 import card
+        s=combat_raw('DEFECT')['combat']['snapshot']
+        p=s['player_state']
+        p['hand']=[card('Dazed',101,-2),card('Dualcast',102),card('Dazed',103,-2)]
+        p['draw_pile']=[card('Defend_B',200+i) for i in range(6)]
+        p['creature']['powers']=[{'power_id':'Equilibrium','amount':1}]
+        s['_headless_rng']['streams']['headless']={'counter':8,'state0':'a201bf24d3b0ed59','state1':'f75058aa4012a374'}
+        s['rng_state']['headless_rng_counter']=8
+        result=self.execute(s,{'type':'END'})
+        self.assertEqual(result['expected_card_uuids']['exhaust_pile'][-2:],
+                         [p['hand'][0]['uuid'],p['hand'][2]['uuid']])
+        self.assertIn(p['hand'][1]['uuid'],result['expected_card_uuids']['hand'])
 
     def test_curiosity_does_not_apply_after_panache_downs_awakened_one(self):
         from .test_headless_batch160_release2 import card

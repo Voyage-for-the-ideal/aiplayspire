@@ -279,7 +279,7 @@ def _single_hand_evidence(s):
     forethought=source=='Forethought';any_number=forethought and up==1
     exhaust=c['exhaust'] or any(power['power_id']=='Corruption' for power in p['creature']['powers'])
     count=99 if any_number else 1
-    if (set(a)!={'source','copies','owner_index','hidden'} or source not in ('Armaments','True Grit','Dual Wield','Burning Pact','Forethought','Night Terror') or c['card_id']!=source or up not in (0,1)
+    if (set(a)!={'source','copies','owner_index','hidden'} or source not in ('Armaments','True Grit','Dual Wield','Burning Pact','Forethought','Night Terror','Recycle') or c['card_id']!=source or up not in (0,1)
             or up and source=='Armaments' or not up and source=='True Grit' or a['owner_index']!=-1
             or copies!=(3 if source=='Night Terror' else 1+up if source=='Dual Wield' else 1) or h['num_cards_to_select']!=count
             or any(h.get(k) is not False for k in ('were_cards_retrieved','up_to'))
@@ -307,7 +307,7 @@ def _single_hand_evidence(s):
                        'target':target,'energy':_int(item['energy_on_use'],'single-hand autoplay energy',0)})
     if (len(set(ids))!=len(ids) or len(selected)>(10 if any_number else 1)
             or len(selected)+len(remaining)<(1 if any_number else 2)
-            or source in ('True Grit','Burning Pact','Forethought','Night Terror') and hidden or forethought and autoplay):
+            or source in ('True Grit','Burning Pact','Forethought','Night Terror','Recycle') and hidden or forethought and autoplay):
         raise HeadlessContractError('Invalid single-hand UUID lineage')
     return {'schema':'headless-single-hand-v1','remaining':remaining,'hidden':hidden,'selected':selected,'copies':copies,
             'pending_card':{'uuid':c['uuid'],'id':source,'upgrades':up,'cost':c['cost'],'turn_cost':c['cost_for_turn'],
@@ -460,6 +460,18 @@ def _private_invariants(snapshot):
             # Imported exactly as native combustHpLoss and compared in the full
             # key, so stacking may change it. Other private fields stay frozen.
             del values['CombustPower.hpLoss']
+        if key == 'player-power:Echo Form':
+            _int(values.get('EchoPower.cardsDoubledThisTurn'), 'Echo copies this turn', 0, 127)
+            del values['EchoPower.cardsDoubledThisTurn']  # Bound by the full native key.
+        if key == 'player-power:Rebound':
+            if values.get('ReboundPower.justEvoked') is not False:
+                raise HeadlessContractError('Unsettled Rebound power')
+            del values['ReboundPower.justEvoked']
+        if key == 'relic:Art of War':
+            for field in ('ArtOfWar.firstTurn', 'ArtOfWar.gainEnergyNext'):
+                if type(values.get(field)) is not bool:
+                    raise HeadlessContractError('Invalid Art of War latch: '+field)
+                del values[field]  # Included in the full native key.
         if key == 'player-power:Mantra':
             # Source constant; the actual amount/presence and resulting stance
             # are compared in the native state key, not frozen as a latch.
@@ -497,6 +509,14 @@ def _private_invariants(snapshot):
             values.pop('Nemesis.fireTimer', None)  # Particle-emission clock, not a combat timer.
             _int(values.get('Nemesis.scytheCooldown'), 'Nemesis.scytheCooldown', -1000000, 2)
             del values['Nemesis.scytheCooldown']  # Advances in the exact native key.
+        if key.startswith('monster:') and key.endswith(':TheCollector'):
+            timer=values.get('TheCollector.fireTimer')
+            if type(timer) not in (int,float) or not math.isfinite(timer):
+                raise HeadlessContractError('Invalid Collector particle timer')
+            del values['TheCollector.fireTimer']
+        if key.startswith('monster:') and key.endswith(':BronzeAutomaton'):
+            _int(values.get('BronzeAutomaton.numTurns'), 'Bronze Automaton move counter', 0, 4)
+            del values['BronzeAutomaton.numTurns']  # Checked against observed move progression.
         if key.startswith('monster:') and key.endswith(':Maw'):
             _int(values.get('Maw.turnCount'), 'Maw.turnCount', 2, 1000000)
             if type(values.get('Maw.roared')) is not bool:
@@ -651,7 +671,7 @@ def _private_invariants(snapshot):
     return out
 
 
-def _private_match(expected, snapshot, command=None):
+def _private_match(expected, snapshot, command=None, *, bronze_birth=False):
     actual = _private_invariants(snapshot)
     if isinstance(command,dict) and command.get('type')=='END':
         key='relic:HoveringKite';field='HoveringKite.triggeredThisTurn'
@@ -666,11 +686,39 @@ def _private_match(expected, snapshot, command=None):
         # births. Their only unmapped fields are stable spawn coordinates and
         # the not-yet-triggered split latch; freeze these on subsequent actions.
         identity = key.rsplit(":", 1)[-1]
+        if bronze_birth and key.startswith('monster:') and identity=='BronzeOrb':
+            continue  # Exact slots and latches are bound by _bronze_progress.
         if not key.startswith("monster:") or identity not in {"SpikeSlime_L", "AcidSlime_L"}: return False
         values = actual[key]
         if set(values) != {identity+".saveX", identity+".saveY"}: return False
         if any(type(values[identity+"."+axis]) not in (int, float) or not math.isfinite(values[identity+"."+axis]) for axis in ("saveX", "saveY")): return False
     return True
+
+
+def _bronze_progress(before, after):
+    old=before['cur_map_node_state']['monster_data']
+    new=after['cur_map_node_state']['monster_data']
+    def boss(rows):
+        return next((m for m in rows if m['creature']['id']=='BronzeAutomaton'),None)
+    a,b=boss(old),boss(new)
+    if a is None:
+        return b is None, False
+    if b is None:return False, False
+    old_turns=a['_private']['BronzeAutomaton.numTurns']
+    new_turns=b['_private']['BronzeAutomaton.numTurns']
+    rolled=b['move_history']!=a['move_history']
+    remaining=0 if old_turns==4 else old_turns+int(a['next_move']!=2)
+    if new_turns!=(remaining if rolled else old_turns):return False, False
+    orbs=[m for m in new if m['creature']['id']=='BronzeOrb']
+    if rolled and a['next_move']==4:
+        slots=[m['creature']['id'] for m in new]
+        valid=(old_turns==0 and b['next_move']==1 and not any(m['creature']['id']=='BronzeOrb' for m in old)
+               and slots==['BronzeOrb','BronzeAutomaton','BronzeOrb']
+               and all(m['move_history']==[m['next_move']]
+                       and m['_private']=={'BronzeOrb.count':i,'BronzeOrb.usedStasis':m['next_move']==3}
+                       and m['next_move'] in (1,2,3) for i,m in enumerate(orbs)))
+        return valid,valid
+    return True,False
 
 
 def _monster_turn_ran(before, after, command):
@@ -792,7 +840,7 @@ class HeadlessCombatBridge:
             if single:
                 evidence=_single_hand_evidence(snapshot);choice=evidence['pending_card']['id']
                 purpose={'True Grit':'exhaust','Burning Pact':'exhaust','Armaments':'upgrade','Dual Wield':'duplicate_combat',
-                         'Forethought':'forethought','Night Terror':'nightmare'}[choice]
+                         'Forethought':'forethought','Night Terror':'nightmare','Recycle':'exhaust'}[choice]
                 controls=raw['interaction']['selection'];ui=raw['cardSelection']
                 any_number=evidence.get('any_number',False)
                 single_confirm=any_number or bool(evidence['selected'])
@@ -1414,12 +1462,14 @@ def verify_combat_effect(plan, after, fingerprint):
             return 'UNVERIFIED'
     actual_rng = {k: s["_headless_rng"]["streams"][k] for k in MODELLED}
     extras = {k: v for k, v in s["_headless_rng"]["streams"].items() if k not in MODELLED}
+    bronze_ok,bronze_birth=_bronze_progress(plan.before.snapshot,s)
     matched = (fingerprint.get("supported") is True and fingerprint.get("rng_restore_mode") == "exact_state"
         and fingerprint.get("projection") == projection(s) == predicted["expected_after"]
         and fingerprint.get("exact_rng") == actual_rng == predicted["expected_exact_rng"]
         and fingerprint.get("native_key") == predicted["expected_native_key"]
         and extras == predicted["unmodelled_rng"] and _private_match(
-            predicted["source_private_invariants"], s, json.loads(plan.command_json))
+            predicted["source_private_invariants"], s, json.loads(plan.command_json),bronze_birth=bronze_birth)
+        and bronze_ok
         and _lagavulin_progress(plan.before.snapshot, s, json.loads(plan.command_json))
         and _thief_progress(plan.before.snapshot, s, json.loads(plan.command_json))
         and _champ_progress(plan.before.snapshot, s, json.loads(plan.command_json))

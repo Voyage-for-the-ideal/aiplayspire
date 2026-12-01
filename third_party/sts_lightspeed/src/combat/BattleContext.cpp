@@ -2299,6 +2299,8 @@ void BattleContext::onUseAttackCard() {
         addToBot( Actions::BuffPlayer<PS::STRENGTH>(1) );
     }
 
+    if (headlessRngKnown && p.hasRelic<R::ART_OF_WAR>()) p.artOfWarGainEnergyNext=false;
+
     const bool necroCost=(c.costForTurn>=2 && (!headlessRngKnown || !c.freeToPlayOnce))
         || (c.isXCost() && item.energyOnUse>=2);
     if (p.hasRelic<R::NECRONOMICON>() && !p.haveUsedNecronomiconThisTurn
@@ -2593,6 +2595,7 @@ void BattleContext::onUseStatusOrCurseCard() {
         if (p.hasRelic<R::BLUE_CANDLE>()) {
             addToBot( Actions::PlayerLoseHp(1, true) );
             item.exhaustOnUse = true;
+            if(headlessRngKnown && !c.doesExhaust())c.forcedExhaust=true;
         }
 
     } else if (c.getType() == CardType::STATUS) {
@@ -3240,7 +3243,13 @@ void BattleContext::drawCards(int count) {
 }
 
 void BattleContext::discardAtEndOfTurn() {
-    auto retained=[&](const CardInstance &c) {return (c.hasSelfRetain() || c.retain) && (headlessRngKnown || !c.isEthereal());};
+    auto retained=[&](const CardInstance &c) {
+        // Java marks Equilibrium's non-Ethereal cards retained before this
+        // action. The later headless shuffle runs only on the leftover hand,
+        // even though no ordinary discard is scheduled.
+        const bool equilibrium=headlessRngKnown && player.hasStatus<PS::EQUILIBRIUM>() && !c.isEthereal();
+        return (equilibrium || c.hasSelfRetain() || c.retain) && (headlessRngKnown || !c.isEthereal());
+    };
     int retainCount = 0;
     for (int i = 0; i < cards.cardsInHand; ++i) {
         auto c = cards.hand[i];

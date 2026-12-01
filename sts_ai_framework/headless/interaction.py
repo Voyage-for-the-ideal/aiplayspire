@@ -2455,12 +2455,20 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
     if kind == "buy":
         row = next((r for r in right.shop_inventory if r["slot_id"] == e["slot_id"]), None)
         consumed = row is None or row.get("sold_out") or row.get("id") != e["id"]  # Courier restock.
+        expected_gold=left.player.gold-e["price"]
+        expected_hp=left.player.current_hp
         if e["item_kind"] == "card":
             added = [c for c in right.deck if c.uuid not in _deck(left)]
             received = any(c.id == e["id"] and c.upgrades == _acquired_upgrades(left, e["upgrades"], e.get("card_type")) for c in added)
+            ids={r.id for r in left.relics}
+            if 'CeramicFish' in ids and 'Ectoplasm' not in ids:
+                expected_gold+=9
+                if 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids:
+                    expected_hp=min(left.player.max_hp,expected_hp+5)
         elif e["item_kind"] == "relic": received = Counter(r.id for r in right.relics)[e["id"]] > Counter(r.id for r in left.relics)[e["id"]]
         else: received = Counter(p.id for p in right.potions if not p.is_empty)[e["id"]] > Counter(p.id for p in left.potions if not p.is_empty)[e["id"]]
-        applied = consumed and received and right.player.gold == left.player.gold - e["price"] and right.screen_type in ("SHOP_SCREEN", "GRID", "CARD_REWARD", "COMBAT_REWARD")
+        applied = consumed and received and right.player.gold == expected_gold and right.screen_type in ("SHOP_SCREEN", "GRID", "CARD_REWARD", "COMBAT_REWARD")
+        if e['item_kind']=='card':applied=applied and right.player.current_hp==expected_hp
     elif kind == "purge":
         raw = json.loads(after.raw_json)
         applied = right.screen_type == "SHOP_SCREEN" and right.player.gold == left.player.gold - e["price"] and _selection_committed(left, right, "purge", [e["uuid"]]) and raw.get("interaction", {}).get("shop", {}).get("purge_available") is False

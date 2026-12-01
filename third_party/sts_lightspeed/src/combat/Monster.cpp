@@ -271,7 +271,9 @@ void Monster::setStatus(MonsterStatus s, int amount) {
     // only copied the amount.  As a result, hasStatus() returned false for
     // imported powers such as Sharp Hide even though getStatusInternal()
     // contained the correct value.
-    setHasStatus(s, amount != 0);
+    // Time Warp remains active at zero, both at combat start and after a
+    // completed twelve-card cycle.
+    setHasStatus(s, amount != 0 || s == MS::TIME_WARP);
 
     switch (s) {
         case MonsterStatus::ARTIFACT:

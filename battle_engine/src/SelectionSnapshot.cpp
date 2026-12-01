@@ -217,7 +217,8 @@ Imported importSelectionSnapshot(const Json &s) {
         info.cardSelectTask=source=="Armaments"?CardSelectTask::ARMAMENTS_HAND:
             source=="True Grit"?CardSelectTask::TRUE_GRIT_HAND:source=="Dual Wield"?CardSelectTask::DUAL_WIELD_HAND:
             source=="Burning Pact"?CardSelectTask::BURNING_PACT_HAND:source=="Forethought"?CardSelectTask::FORETHOUGHT_HAND:
-            source=="Night Terror"?CardSelectTask::NIGHTMARE_HAND:CardSelectTask::INVALID;
+            source=="Night Terror"?CardSelectTask::NIGHTMARE_HAND:
+            source=="Recycle"?CardSelectTask::RECYCLE_HAND:CardSelectTask::INVALID;
         need(isHeadlessSingleHand(info.cardSelectTask),"single_hand_source");
         info.data0=data.at("copies");
     } else if(name=="DiscardActionState")info.cardSelectTask=CardSelectTask::DISCARD;

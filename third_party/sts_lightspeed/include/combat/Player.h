@@ -83,6 +83,8 @@ namespace sts {
         int8_t  omamoriCounter = 0;
         int8_t  sundialCounter = 0;
         bool haveUsedNecronomiconThisTurn = false;
+        bool artOfWarGainEnergyNext = false;
+        bool artOfWarFirstTurn = false;
 
         // special power info
         int8_t  combustHpLoss = 0;

@@ -383,6 +383,8 @@ public final class HeadlessCombatExport {
             && read(a,"p")==p && a.source==p && a.target==p && read(a,"dupeAmount").equals(c.upgraded?2:1))return c.cardID;
         if(c.cardID.equals("Night Terror") && a instanceof com.megacrit.cardcrawl.actions.unique.NightmareAction
                 && read(a,"p")==p && a.source==p && a.target==p && a.amount==3)return c.cardID;
+        if(c.cardID.equals("Recycle") && a.getClass()==com.megacrit.cardcrawl.actions.defect.RecycleAction.class
+                && read(a,"p")==p && a.source==null && a.target==null)return c.cardID;
         if((c.cardID.equals("True Grit") && c.upgraded || c.cardID.equals("Burning Pact")) && a instanceof com.megacrit.cardcrawl.actions.common.ExhaustAction
             && read(a,"p")==p && a.amount==1 && a.source==null && a.target==null && read(a,"isRandom").equals(false)
             && read(a,"anyNumber").equals(false) && read(a,"canPickZero").equals(false))return c.cardID;
@@ -400,7 +402,7 @@ public final class HeadlessCombatExport {
         if(read(q,"targetCard")!=c || !targetOk || q.exhaustCard!=exhaust || q.returnToHand || read(q,"reboundCard").equals(true)
                 || c.exhaustOnUseOnce || c.purgeOnUse || c.dontTriggerOnUseCard || c.returnToHand)
             throw new IllegalStateException("Single hand cleanup flags");
-        List<AbstractCard> hidden=source.equals("True Grit") || source.equals("Burning Pact") || source.equals("Forethought") || source.equals("Night Terror")?List.of():(List<AbstractCard>)read(am.currentAction,
+        List<AbstractCard> hidden=source.equals("True Grit") || source.equals("Burning Pact") || source.equals("Forethought") || source.equals("Night Terror") || source.equals("Recycle")?List.of():(List<AbstractCard>)read(am.currentAction,
                 source.equals("Armaments")?"cannotUpgrade":"cannotDuplicate");
         continuation.add(obj("state_class","savestate.actions.UseCardActionState","state",
                     obj("card",card(c),"targetIndex",-2,"exhaustCard",exhaust,"returnToHand",false,"reboundCard",false)));
