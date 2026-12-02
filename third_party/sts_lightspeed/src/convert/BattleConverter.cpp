@@ -757,6 +757,9 @@ BattleContext BattleConverter::convertFromJson(const nlohmann::json &json, int *
         };
 
 
+        monster->sourceMoveState = m.value("source_move_state",false);
+        monster->heartBuffCount = m.value("heart_buff_count",0);
+
         // monster powers
         auto powers = m["powers"];
         for (int j = 0; j < static_cast<int>(powers.size()); ++j) {

@@ -86,6 +86,8 @@ sudo systemd-run --unit=headless-offline-combat-contract --collect --wait \
   -p NoNewPrivileges=yes /bin/bash "$W/tools/run-combat-contract.sh" "$P" "$W"
 ```
 
+同一脚本还运行机制审计回归：在独立存档中推进原版敌人与遗物，逐步比较 Java 原生状态、目标槽、卡牌 UUID 和完整 RNG。结果见 `reports/mechanism-replay.log`；这些定向战斗片段不算完整实机战斗或完整跑局。
+
 本地报告：`D:/code/aiplayspire/debug/headless-combat-contract`；服务器原件：`/home/ubuntu/headless-spire-poc/offline-combat-contract-v1/reports`。保存 Java 编译／夹具、原生构建／测试、跨语言结果、源码与二进制 SHA-256、最后线上只读核对。
 
 下一步继续补 headlessRng 语义、怪物／能力私有字段和战斗选择／终局边界，再接串行执行屏障、其他角色非战斗桥及采集数据闭环。四角色服务器采集目标保持 active。

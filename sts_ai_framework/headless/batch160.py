@@ -12,7 +12,7 @@ import time
 import uuid
 
 from . import agent as agent_module
-from battle_engine.profiles import TURN_POLICIES
+from battle_engine.profiles import TURN_POLICIES, TURN_POLICY
 from .agent import HeadlessCollector, ROLES, check_permits, resource_sample, save_json
 from .suite import failed_attempt
 
@@ -345,7 +345,7 @@ def main(argv=None):
     parser.add_argument('--max-actions',type=int,default=3000)
     parser.add_argument('--ascension',type=int,default=10)
     parser.add_argument('--seed-base',type=int,default=5050201)
-    parser.add_argument('--combat-search',choices=TURN_POLICIES,default='legacy')
+    parser.add_argument('--combat-search',choices=TURN_POLICIES,default=TURN_POLICY)
     cohort=parser.add_mutually_exclusive_group()
     cohort.add_argument('--selection',type=Path)
     cohort.add_argument('--schedule',type=Path)
@@ -353,10 +353,7 @@ def main(argv=None):
     args=parser.parse_args(argv);root=args.root.resolve();path=root/'reports/batch-status.json'
     signal.signal(signal.SIGTERM,agent_module.request_stop);signal.signal(signal.SIGINT,agent_module.request_stop)
     configuration={k:str(getattr(args,k)) for k in ('launcher','native','checkpoint')}
-    search_options={}
-    if args.combat_search!='legacy':
-        configuration['combat_search']=args.combat_search
-        search_options['combat_search']=args.combat_search
+    configuration['combat_search']=args.combat_search
     plan=make_plan(root,args.lane,ascension=args.ascension,max_actions=args.max_actions,
                    seed_base=args.seed_base,configuration=configuration,
                    seeds=selected_seeds(args.selection) if args.selection else None,
@@ -374,7 +371,7 @@ def main(argv=None):
             if reason:return _stopped(path,state,reason,stage='initializing',failure=True)
             _save(path,state,status='initializing',finished=False)
             try:collector=HeadlessCollector(root,args.launcher,args.native,args.checkpoint,
-                                           ascension=args.ascension,max_actions=args.max_actions,**search_options)
+                                           ascension=args.ascension,max_actions=args.max_actions,combat_search=args.combat_search)
             except Exception as error:return _stopped(path,state,repr(error),stage='initializing',failure=True)
             return _execute(collector,path,state)
     except Exception as error:

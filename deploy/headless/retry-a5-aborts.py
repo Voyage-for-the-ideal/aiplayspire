@@ -1,14 +1,11 @@
-"""Inventory the sealed A5 dual-lane batch and retry only technical aborts."""
+"""Read sealed A5 batches and existing retry reports from the retired search."""
 import argparse
 from collections import Counter, defaultdict, deque
 import hashlib
 import json
 from pathlib import Path
-import signal
-import uuid
 
-from sts_ai_framework.headless.agent import HeadlessCollector, ROLES, request_stop, save_json
-from sts_ai_framework.headless.batch import lane_lock
+from sts_ai_framework.headless.agent import ROLES
 
 
 SETTINGS = dict(search_policy="legacy", search_profile="DEEP", max_expansions=15000, timeout_ms=0)
@@ -93,33 +90,6 @@ def inventory(batch):
                 source_summary_sha256=summaries, counts=counts, cases=cases)
 
 
-def run(root, manifest, shard, shards):
-    if not 0 <= shard < shards or shards < 1:
-        raise ValueError("Invalid worker shard")
-    source = read(manifest)
-    if root.is_relative_to(Path(source["batch"])):
-        raise ValueError("Retries require a separate runtime")
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-    with lane_lock(root):
-        agent = HeadlessCollector(root, str(root / "tools/start-session.sh"), str(root / "native-bin/battle-engine-worker"),
-                                  str(root / "value-format12.pth"), ascension=5)
-        if agent.runtime_search != SETTINGS:
-            raise ValueError("Unexpected retry search settings")
-        for case in source["cases"][shard::shards]:
-            receipt = root / "reports" / f"retry-{case['seed']}.json"
-            if receipt.exists():
-                raise ValueError(f"Retry receipt already exists: {receipt}")
-            attempt = uuid.uuid4().hex
-            print(json.dumps(dict(kind="start", attempt_id=attempt, **case)), flush=True)
-            result = agent.episode(case["role"], case["seed"], attempt_id=attempt)
-            row = dict(original=case, outcome=outcome(result), result=result, manifest_sha256=digest(manifest),
-                       search=agent.runtime_search)
-            save_json(receipt, row)
-            print(json.dumps(dict(kind="settled", seed=case["seed"], outcome=row["outcome"],
-                                  floor=result["last_floor"], attempt_id=attempt)), flush=True)
-
-
 def status(root, manifest):
     source = read(manifest)
     wanted = {case["seed"]: case for case in source["cases"]}
@@ -149,11 +119,6 @@ def main():
     inv = commands.add_parser("inventory")
     inv.add_argument("--batch", required=True, type=Path)
     inv.add_argument("--output", required=True, type=Path)
-    retry = commands.add_parser("run")
-    retry.add_argument("--root", required=True, type=Path)
-    retry.add_argument("--manifest", required=True, type=Path)
-    retry.add_argument("--shard", required=True, type=int)
-    retry.add_argument("--shards", required=True, type=int)
     report = commands.add_parser("status")
     report.add_argument("--root", required=True, type=Path)
     report.add_argument("--manifest", required=True, type=Path)
@@ -166,8 +131,6 @@ def main():
         with output.open("x", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
         print(json.dumps(dict(counts=data["counts"], retries=len(data["cases"]))))
-    elif args.operation == "run":
-        run(args.root.resolve(strict=True), args.manifest.resolve(strict=True), args.shard, args.shards)
     else:
         print(json.dumps(status(args.root.resolve(strict=True), args.manifest.resolve(strict=True)), indent=2))
 

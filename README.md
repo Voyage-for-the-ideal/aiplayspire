@@ -12,7 +12,7 @@ Plain LLM prompting is a poor fit for Slay the Spire's decision structure, so th
 
 1. **Long-horizon, enumerable decisions** — card rewards, purchases, removals, upgrades, boss relics, event branches. Each candidate can be applied to the current state and scored, but its true value only shows up acts later. A **learned value function** V(S) — trained on ~157M decision states replayed from 13.4M validated recorded runs — provides the long-horizon comparison; candidates are evaluated as hypothetical next-states (enumerate → simulate → argmax V).
 2. **Map routing** — a **deterministic six-level limited-horizon planner** enumerates visible DAG paths, evaluates growth, forced risk, recovery access, optionality, and key reachability, then executes one step and replans. MAP states never enter the LLM path.
-3. **Combat** — one native C++ core simulates and searches card plays, targets and potions. Windows calls it inside the game through JNI; Linux headless collection uses its worker.
+3. **Combat** — one native C++ core uses `layered-v1` to search card plays, targets and potions. Windows calls it inside the game through JNI; Linux headless collection uses its worker.
 4. **Everything else that is unstructured** — rare non-map screens, legacy non-map payloads, novel situations. An **LLM** with a structured-output contract acts as the general reasoning fallback, and deterministic rules handle the few decisions that have a provably correct answer (opening chests, claiming key relics).
 
 ## System Architecture

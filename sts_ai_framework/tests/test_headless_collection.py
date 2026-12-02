@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sts_ai_framework.headless.collection import EpisodeWriter, validate_episode
+from sts_ai_framework.headless.collection import EpisodeWriter, iter_episode_records, validate_episode
 from sts_ai_framework.headless.interaction import IroncladInteractionBridge
 from sts_ai_framework.models import GameAction
 from sts_ai_framework.tests.test_headless_flow import terminal
@@ -88,6 +88,35 @@ class CollectionContractTest(unittest.TestCase):
         with gzip.open(path, "wt", encoding="utf-8") as stream:
             for row in rows: stream.write(json.dumps(row) + "\n")
         with self.assertRaises(ValueError): validate_episode(path)
+
+    def test_long_combat_history_round_trips_under_byte_budget(self):
+        w=self.writer()
+        before,after=self.replies()
+        history=[{"uuid":f"card-{i}","facts":"x"*400} for i in range(80)]
+        before["state"]["combat"]={"snapshot":{"cards_played_this_combat":history}}
+        before["state"]["combat_receipt"]={"played_card_uuids":[c["uuid"] for c in history]}
+        after["state"]["combat"]=copy.deepcopy(before["state"]["combat"])
+        after["state"]["combat"]["snapshot"]["cards_played_this_combat"].append({"uuid":"new"})
+        after["state"]["combat_receipt"]={"played_card_uuids":[*before["state"]["combat_receipt"]["played_card_uuids"],"new"]}
+        w.observation(before)
+        w.max_bytes=w.bytes+6000  # Fits the suffix, not a second full history.
+        w.transition(before_sequence=1,after_sequence=2,method="endTurn",args=[],effect="APPLIED",policy={})
+        w.observation(after)
+        result=w.finish(error="test close")
+        logical=[r["state"] for r in iter_episode_records(result["path"]) if r["type"]=="observation"]
+        self.assertEqual(logical,[before["state"],after["state"]])
+
+        with gzip.open(result["path"],"rt",encoding="utf-8") as stream:
+            records=[json.loads(line) for line in stream]
+        delta=records[3]["record"]
+        self.assertEqual(delta["history_prefixes"]["combat.snapshot.cards_played_this_combat"],80)
+        delta["history_prefixes"]["combat.snapshot.cards_played_this_combat"]=79
+        with gzip.open(result["path"],"wt",encoding="utf-8") as stream:
+            for row in records: stream.write(json.dumps(row)+"\n")
+        with self.assertRaisesRegex(ValueError,"history prefix"):
+            list(iter_episode_records(result["path"]))
+        with self.assertRaisesRegex(ValueError,"hash chain"):
+            validate_episode(result["path"],require_complete=False)
 
 
 if __name__ == "__main__": unittest.main()

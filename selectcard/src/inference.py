@@ -1,10 +1,12 @@
 import math
 try:
     from .multiscale import distribution
-    from .data_contract import active_bins, HAZARD_ENDPOINTS, COARSE_ENDPOINTS
+    from .data_contract import active_bins, HAZARD_ENDPOINTS, COARSE_ENDPOINTS, STAGE_ENDPOINTS
+    from .value_rules import ValueRule
 except ImportError:
     from multiscale import distribution
-    from data_contract import active_bins, HAZARD_ENDPOINTS, COARSE_ENDPOINTS
+    from data_contract import active_bins, HAZARD_ENDPOINTS, COARSE_ENDPOINTS, STAGE_ENDPOINTS
+    from value_rules import ValueRule
 
 import torch
 import copy
@@ -189,7 +191,10 @@ class InferenceTokenizer:
         )
 
 class STSInferenceEngine:
-    def __init__(self, model_path=None):
+    value_rule = ValueRule.LEGACY
+
+    def __init__(self, model_path=None, *, value_rule=ValueRule.LEGACY):
+        self.value_rule = ValueRule(value_rule)
         self.model_path = str(model_path) if model_path is not None else None
         self.content_catalog = _vanilla_content_catalog()
         if model_path:
@@ -308,6 +313,7 @@ class STSInferenceEngine:
         expected_floor, heart = float(d["expected_floor"][0]), float(d["heart_probability"][0])
         result = dict(active_bins=bins, hazards=hazards, survival=survival,
                       heart_conditional=float(torch.sigmoid(outputs.heart[0])), heart_probability=heart,
+                      reach_34=float(d["milestones"][0, STAGE_ENDPOINTS.index(34)]),
                       expected_floor=expected_floor, value=(expected_floor+bonus*heart)/(57+bonus))
         self._last_evaluation = result
         observer = getattr(self, "trace_observer", None)
@@ -325,7 +331,10 @@ class STSInferenceEngine:
         return self._evaluate_state_distribution(state)["survival"]
 
     def evaluate_state(self, state, heart_bonus_floors=None):
-        return self._evaluate_state_distribution(state, heart_bonus_floors)["value"]
+        result = self._evaluate_state_distribution(state, heart_bonus_floors)
+        if heart_bonus_floors is not None or self.value_rule is ValueRule.LEGACY:
+            return result["value"]
+        return self.value_rule.score(float(state["floor"]), result)
 
     def evaluate_state_logits(self, state):
         with torch.no_grad():

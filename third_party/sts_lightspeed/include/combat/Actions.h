@@ -131,7 +131,7 @@ namespace sts {
         static Action GainBlockRandomEnemy(int sourceMonster, int amount);
 
         static Action SummonGremlins();
-        static Action SpawnTorchHeads();
+        static Action SpawnTorchHeads(bool exact=false,bool initial=false);
         static Action SpireShieldDebuff(); // only called if player has orb slots
 
         static Action ExhaustRandomCardInHand(int count, bool rollWithOneCard = false);

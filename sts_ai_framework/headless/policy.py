@@ -2,17 +2,20 @@
 import copy
 import json
 
+from selectcard.src.value_rules import ValueRule
+
+from ..event_rules import MIND_BLOOM_HP_FLOOR, structured_event_rule
 from ..llm_agent_parts.event_expectimax import generated_card_choice, score_choice
 from ..llm_agent_parts.value_payload import value_state_payload
 from ..routing.planner import RoutePlanner
 
 
 class HeadlessValuePolicy:
-    def __init__(self, model_path):
+    def __init__(self, model_path, *, value_rule=ValueRule.LEGACY):
         import torch
         from selectcard.src.inference import STSInferenceEngine
         torch.set_num_threads(1)
-        self.engine = STSInferenceEngine(model_path)
+        self.engine = STSInferenceEngine(model_path, value_rule=value_rule)
         self.router = RoutePlanner()
         self._match_memory = {}
         self._skipped_rewards = set()
@@ -36,6 +39,13 @@ class HeadlessValuePolicy:
     def _choose(self, frame):
         if not frame.actions: raise ValueError("No semantically legal menu action")
         state = frame.state
+        rule = structured_event_rule(state)
+        if rule is not None and rule[1] == MIND_BLOOM_HP_FLOOR:
+            choice_index, policy = rule
+            action = next((a for a in frame.actions if a.native_method == "chooseDialogOption"
+                           and a.api_action.choice_index == choice_index), None)
+            if action is not None:
+                return action, {"policy": policy}
         if frame.actions[0].native_method == "chooseMatchCard":
             facts = json.loads(frame.raw_json)["interaction"]["match_game"]
             memory = self._match_memory.setdefault((frame.run_id, state.act, state.floor), {})

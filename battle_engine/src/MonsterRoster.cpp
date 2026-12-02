@@ -43,6 +43,39 @@ void MonsterRoster::prepare(const J &snapshot,J &monsters) {
     if(layout=="BronzeAutomaton"){xs={{-300,-50,200,400,600}};bossSlot=1;fallback={0,2};}
     if(layout=="TheCollector"){xs={{-470,-285,60,400,600}};bossSlot=2;fallback={0,1};}
     if(layout=="SlimeBoss"){xs={{-519,-251,-14,254,600}};bossSlot=0;}
+    std::array<int,2> collectorSlots{{-1,-1}};
+    const bool collectorExact=layout=="TheCollector" && snapshot.contains("_headless_rng");
+    if(collectorExact) {
+        const auto fail=[](bool condition) {
+            if(!condition)throw std::runtime_error("invalid_state:TheCollector.enemySlots");
+        };
+        const auto boss=std::find_if(source.begin(),source.end(),[](const J &m){
+            return m.at("creature").at("id")=="TheCollector";
+        });
+        fail(boss->contains("enemy_slots"));
+        const auto &slots=boss->at("enemy_slots");
+        fail(slots.is_array() && slots.size()==2);
+        const bool initial=boss->at("_private").at("TheCollector.initialSpawn").get<bool>();
+        if(initial) {
+            fail(slots==J::array({-1,-1}) && source.size()==1);
+        } else {
+            fail(slots[0]!=slots[1]);
+            for(int slot=0;slot<2;++slot) {
+                const auto &index=slots[slot];
+                fail(index.is_number_integer() && index>=0 && index<source.size());
+                collectorSlots[slot]=index.get<int>();
+                const auto &child=source.at(collectorSlots[slot]).at("creature");
+                fail(child.at("id")=="TorchHead" && child.contains("draw_x"));
+                // At equal x the newest spawn is inserted before the corpse.
+                for(int i=0;i<collectorSlots[slot];++i) {
+                    const auto &old=source.at(i).at("creature");
+                    fail(old.at("id")!="TorchHead" || old.at("draw_x")!=child.at("draw_x"));
+                }
+            }
+            fail(source.at(collectorSlots[0]).at("creature").at("draw_x") <
+                source.at(collectorSlots[1]).at("creature").at("draw_x"));
+        }
+    }
     std::set<int> occupied;
     int active=0,historyIndex=0,slimeSpike=0,slimeAcid=0;
     for(std::size_t i=0;i<source.size();++i) {
@@ -70,6 +103,11 @@ void MonsterRoster::prepare(const J &snapshot,J &monsters) {
         const bool skip=gone(m) && (spawning || source.size()>5 || c.at("current_health").get<int>()>0);
         v["is_gone"]=skip;
         if(skip){v["powers"]=J::array();continue;}
+        if(collectorExact && id=="TorchHead") {
+            const auto match=std::find(collectorSlots.begin(),collectorSlots.end(),int(i));
+            if(match==collectorSlots.end())throw std::runtime_error("unmapped_live_collector_torch_head");
+            slot=int(match-collectorSlots.begin());
+        }
         if(++active>5)throw std::runtime_error("monster_capacity");
         if(layout.empty())continue;
         if(slot<0) {

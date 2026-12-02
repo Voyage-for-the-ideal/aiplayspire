@@ -31,6 +31,7 @@ namespace sts {
         int regretCardCount = 0; // maybe use to indicate triggerOnUse too?
 
         bool purgeOnUse = false;
+        bool copyOutsideLimbo = false;
         bool exhaustOnUse = false;
 
         CardQueueItem() = default;

@@ -468,6 +468,11 @@ void Player::attacked(BattleContext &bc, int enemyIdx, int calculatedDamage) {
         damage = 1;
     }
 
+    // Static Discharge is onAttacked, before Tungsten Rod's onLoseHpLast.
+    if (bc.headlessRngKnown && damage>0)
+        for (int i=0;i<getStatus<PS::STATIC_DISCHARGE>();++i)
+            bc.addToTop(Actions::ChannelOrb(Orb::LIGHTNING));
+
     if (damage > 0 && hasRelic<RelicId::TUNGSTEN_ROD>()) {
         damage -= 1;
     }
@@ -484,7 +489,7 @@ void Player::attacked(BattleContext &bc, int enemyIdx, int calculatedDamage) {
         }
 
         // Static Discharge only triggers on unblocked attack damage
-        if (hasStatus<PS::STATIC_DISCHARGE>()) {
+        if (!bc.headlessRngKnown && hasStatus<PS::STATIC_DISCHARGE>()) {
             bc.addToTop( Actions::ChannelOrb(Orb::LIGHTNING, getStatus<PS::STATIC_DISCHARGE>()) );
         }
 
@@ -533,7 +538,7 @@ void Player::hpWasLost(BattleContext &bc, int amount, bool selfDamage) {
     // Emotion Chip listens to wasHPLost, including self-damage and direct
     // HP-loss effects, not only unblocked enemy attacks.
     if (hasRelic<RelicId::EMOTION_CHIP>()) {
-        lastDamageTaken += amount;
+        lastDamageTaken = 1;
     }
 
     bool wasBloodied = curHp <= maxHp/2;
@@ -774,9 +779,11 @@ void Player::applyAtEndOfRoundPowers() {
 void Player::applyStartOfTurnRelics(BattleContext &bc) {
     //****** Player relics atTurnStart ******
     if (hasRelic<R::ART_OF_WAR>()) {
-        if (attacksPlayedThisTurn == 0) {
+        if (bc.headlessRngKnown ? (artOfWarGainEnergyNext && !artOfWarFirstTurn) : attacksPlayedThisTurn == 0) {
             bc.addToBot(Actions::GainEnergy(1));
         }
+        artOfWarFirstTurn = false;
+        artOfWarGainEnergyNext = true;
     }
 
     if (hasRelic<R::BRIMSTONE>()) {
@@ -803,10 +810,14 @@ void Player::applyStartOfTurnRelics(BattleContext &bc) {
         // if we lost HP last turn, all orbs trigger their passive at the
         // start of this turn
         if (lastDamageTaken > 0) {
-            const int orbCount = bc.player.getOrbCount();
-            for (int i = 0; i < orbCount; ++i) {
-                bc.addToBot(Actions::TriggerOrbPassive(i, 1));
-            }
+            // Impulse is queued here; it visits the orbs present when it runs,
+            // enqueuing their effects behind work already in the action queue.
+            bc.addToBot({[](BattleContext &b) {
+                auto &p = b.player;
+                const int count = p.getOrbCount();
+                for (int i = 0; i < count; ++i) p.triggerOrbPassive(b, i);
+                if (count && p.hasRelic<R::GOLD_PLATED_CABLES>()) p.triggerOrbPassive(b, 0);
+            }});
         }
         lastDamageTaken = 0;
     }
@@ -843,6 +854,8 @@ void Player::applyStartOfTurnRelics(BattleContext &bc) {
     if (hasRelic<R::MERCURY_HOURGLASS>()) {
         bc.addToBot( Actions::DamageAllEnemy(3) );
     }
+
+    if (hasRelic<R::HOVERING_KITE>()) hoveringKiteTriggered = false;
 
     if (hasRelic<R::NECRONOMICON>()) {
         haveUsedNecronomiconThisTurn = false;
@@ -1022,13 +1035,16 @@ void Player::applyStartOfTurnPowers(BattleContext &bc) {
 
 void Player::applyStartOfTurnPostDrawRelics(BattleContext &bc) {
     // ****** Player Relics AtTurnStartPostDraw ******
+    const bool tongsFirst=bc.headlessRngKnown && bc.miscBits.test(BattleContext::TONGS_BEFORE_POCKETWATCH);
+    if (tongsFirst && hasRelic<R::WARPED_TONGS>())
+        bc.addToBot(Actions::UpgradeRandomCardAction());
     if (hasRelic<R::POCKETWATCH>()) {
         if (cardsPlayedThisTurn <= 3) {
             bc.addToBot(Actions::DrawCards(3));
         }
     }
 
-    if (hasRelic<R::WARPED_TONGS>()) {
+    if (!tongsFirst && hasRelic<R::WARPED_TONGS>()) {
         bc.addToBot(Actions::UpgradeRandomCardAction());
     }
 }

@@ -271,13 +271,13 @@ Action Actions::MakeTempCardInDrawPile(const CardInstance &c, int amount, bool s
     // the random calculation is done in an effect so it be wrong to do it here?
     return {[=](BattleContext &bc) {
         for (int i = 0; i < amount; ++i) {
-            if (shuffleInto) {
-                CardInstance card(c);
-                bc.configureCostsOnNewCard(card);
-                const int idx = bc.cards.drawPile.empty() ? 0 : bc.cardRandomRng.random(static_cast<int>(bc.cards.drawPile.size()-1));
-                bc.cards.createTempCardInDrawPile(idx, card);
-            }
-            // todo else
+            CardInstance card(c);
+            bc.configureCostsOnNewCard(card);
+            const int size=static_cast<int>(bc.cards.drawPile.size());
+            // The top is the back of the pile. Spire Spear's A18 Burns go
+            // directly there; only random insertion uses cardRandomRng.
+            const int idx=!shuffleInto ? size : size==0 ? 0 : bc.cardRandomRng.random(size-1);
+            bc.cards.createTempCardInDrawPile(idx, card);
         }
     }};
 }
@@ -791,8 +791,26 @@ Action Actions::SummonGremlins() {
     }};
 }
 
-Action Actions::SpawnTorchHeads() {
+Action Actions::SpawnTorchHeads(bool exact,bool initial) {
     return {[=] (BattleContext &bc) {
+        if(exact) {
+            // Java enumerates enemySlots keys 1, 2. Key 1 is the rightmost head.
+            for(int slot:{1,0}) {
+                auto &m=bc.monsters.arr[slot];
+                if(!initial && !m.isDying())continue;
+                notifyMonsterSpawn(bc,slot,slot==0?-470:-285);
+                m=Monster();
+                bc.monsterHpRng.random(38,40); // superclass constructor, followed by setHp
+                m.construct(bc,MonsterId::TORCH_HEAD,slot);
+                m.setMove(MMID::TORCH_HEAD_TACKLE); // constructor
+                m.rollMove(bc); // SpawnMonsterAction.init()
+                m.buff<MS::MINION>();
+                if(bc.player.hasRelic<R::PHILOSOPHERS_STONE>())m.buff<MS::STRENGTH>(1);
+                ++bc.monsters.monstersAlive;
+            }
+            bc.monsters.monsterCount=std::max(3,bc.monsters.monsterCount);
+            return;
+        }
         const auto spawnCount = 3-bc.monsters.monstersAlive;
 #ifdef sts_asserts
         assert(spawnCount > 0);
@@ -869,6 +887,9 @@ Action Actions::InfernalBladeAction() {
     return {[=] (BattleContext &bc) {
         const auto cid = getTrulyRandomCardInCombat(bc.cardRandomRng, bc.player.cc, CardType::ATTACK);
         CardInstance c(cid);
+        // BloodForBlood.makeCopy() discounts the fresh copy before setting its turn cost.
+        if (bc.headlessRngKnown && cid == CardId::BLOOD_FOR_BLOOD)
+            c.updateCost(-bc.player.timesDamagedThisCombat);
         c.setCostForTurn(0);
         bc.addToTop( Actions::MakeTempCardInHand(c) );
     }};
@@ -1184,7 +1205,7 @@ Action Actions::WarcryAction() {
 Action Actions::TimeEaterPlayCardQueueItem(const CardQueueItem &x) {
     return {[=] (BattleContext &bc) {
         auto item = x;
-        item.exhaustOnUse |= bc.curCardQueueItem.card.doesExhaust();
+        item.exhaustOnUse |= (bc.headlessRngKnown ? item.card : bc.curCardQueueItem.card).doesExhaust();
         item.triggerOnUse = false;
         bc.curCardQueueItem = item;
         bc.onAfterUseCard();
@@ -1291,7 +1312,8 @@ Action Actions::RecycleCardSelectAction() {
         if (bc.cards.cardsInHand == 1) {
             bc.chooseRecycleCard(0);
         } else {
-            bc.openSimpleCardSelectScreen(CardSelectTask::RECYCLE, 1);
+            if(bc.headlessRngKnown)openCharacterSelection(bc,CardSelectTask::RECYCLE_HAND,1);
+            else bc.openSimpleCardSelectScreen(CardSelectTask::RECYCLE, 1);
         }
     }};
 }
@@ -1679,7 +1701,12 @@ Action Actions::WhirlwindAction(int baseDamage, int energy, bool useEnergy) {
 
         const auto effectAmount = energy + (bc.player.hasRelic<R::CHEMICAL_X>() ? 2 : 0);
         if (effectAmount > 0) {
-            Actions::AttackAllMonsterRecursive(damageMatrix, effectAmount).actFunc(bc);
+            if (bc.headlessRngKnown) {
+                // Java appends each damage action after onUseCard and cleanup.
+                // A just-triggered Thorn response then runs before the next hit;
+                // Malleable block and Reactive rolls go behind all current hits.
+                for (int i=0;i<effectAmount;++i)bc.addToBot(Actions::AttackAllEnemy(damageMatrix));
+            } else Actions::AttackAllMonsterRecursive(damageMatrix, effectAmount).actFunc(bc);
         }
     }};
 }

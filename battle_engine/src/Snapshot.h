@@ -3,6 +3,7 @@
 #include "combat/BattleContext.h"
 #include "MonsterRoster.h"
 #include <array>
+#include <functional>
 #include <string>
 #include <memory>
 
@@ -33,10 +34,14 @@ void executeImported(Imported &imported,const sts::search::Action &action);
 Imported importSnapshot(const Json &snapshot);
 // An owner (a worker or a JVM battle session) is serialized by its adapter.
 class Session {
+public:
+    using LaneMemoryProbe=std::function<bool(std::uint64_t)>;
+private:
     struct Cache;
     std::unique_ptr<Cache> state;
+    LaneMemoryProbe laneMemoryReached;
 public:
-    Session();
+    explicit Session(LaneMemoryProbe laneMemoryReached={});
     ~Session();
     Json search(const Json &request);
 };

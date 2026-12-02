@@ -1,10 +1,12 @@
 import copy
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from sts_ai_framework.headless.policy import HeadlessValuePolicy
-from sts_ai_framework.headless.interaction import IroncladInteractionBridge
+from sts_ai_framework.headless.interaction import IroncladInteractionBridge, verify_effect
 from sts_ai_framework.tests.test_headless_interaction import pick, reward, card, event, we_meet
+from sts_ai_framework.tests.test_structured_events import mind_bloom_event
 
 
 class HeadlessPolicyTest(unittest.TestCase):
@@ -57,6 +59,66 @@ class HeadlessPolicyTest(unittest.TestCase):
         action, meta = policy.choose(frame)
         self.assertEqual((0,), action.native_args)
         self.assertEqual(30, meta["score"])
+
+    def test_mind_bloom_rule_maps_native_button_and_preserves_value_scoring_at_boundaries(self):
+        for floor, hp, disabled, expected_button, expected_index, uses_rule in [
+            (40, 9, None, 0, 0, True),
+            (42, 7, None, 2, 2, True),
+            (42, 7, 0, 2, 1, True),
+            (42, 7, 2, 0, 0, False),
+            (42, 8, None, 2, 2, False),
+            (41, 7, None, 2, 2, False),
+        ]:
+            with self.subTest(floor=floor, hp=hp, disabled=disabled):
+                source = event()
+                source.update(floor=floor, act=3)
+                source["player"].update(hp=hp, maxHp=80)
+                menu = mind_bloom_event(floor)
+                if disabled is not None:
+                    menu["choices"][disabled].update(enabled=False, action_index=None)
+                    for index, choice in enumerate(c for c in menu["choices"] if c["enabled"]):
+                        choice["action_index"] = index
+                source["interaction"]["event"] = menu
+                frame = IroncladInteractionBridge().observe(source, run_id="run", sequence=1)
+                policy = self.policy()
+                policy.engine.evaluate_state = Mock(side_effect=lambda c: int(
+                    any(e["type"] in ("gain_gold", "full_heal") for e in c["effects"])
+                ))
+                action, meta = policy.choose(frame)
+                self.assertEqual("chooseDialogOption", action.native_method)
+                self.assertEqual((expected_button,), action.native_args)
+                self.assertEqual(expected_index, action.api_action.choice_index)
+                if uses_rule:
+                    self.assertEqual("mind_bloom_hp_floor", meta["policy"])
+                    policy.engine.evaluate_state.assert_not_called()
+                else:
+                    self.assertEqual("format12-post-action-value", meta["policy"])
+                    self.assertTrue(policy.engine.evaluate_state.called)
+
+    def test_mind_bloom_heal_is_confirmed_when_omamori_blocks_doubt(self):
+        from sts_ai_framework.tests.test_headless_flow import enrich
+
+        source = event()
+        source.update(floor=42, act=3, room="EventRoom", roomPhase="EVENT", seed=1,
+                      runMode={"is_daily": False, "is_endless": False, "is_trial": False,
+                               "is_beta": False, "chose_seed": True, "special_seed": None})
+        enrich(source, event_class="MindBloom")
+        source["interaction"].update(event=mind_bloom_event(42), event_transitions={})
+        source["player"].update(hp=7, maxHp=80, relics=[{"id": "Omamori", "name": "Omamori", "counter": 1}])
+        after = copy.deepcopy(source)
+        leave = event(effects=[], phase="LEAVE", followup="MAP", kind="CONTINUE")["interaction"]["event"]
+        after["interaction"]["event"] = dict(leave, id="MindBloom", class_name="MindBloom", decision_kind="FORCED")
+        after["player"]["hp"] = 80
+        after["player"]["relics"][0]["counter"] = 0
+
+        bridge = IroncladInteractionBridge()
+        before = bridge.observe(source, run_id="run", sequence=1)
+        action, _ = self.policy().choose(before)
+        plan = bridge.prepare(before, action.api_action)
+        self.assertEqual((2,), plan.action.native_args)
+        self.assertEqual("APPLIED", verify_effect(plan, bridge.observe(after, run_id="run", sequence=2)).status)
+        after["player"]["relics"][0]["counter"] = 1
+        self.assertEqual("UNVERIFIED", verify_effect(plan, bridge.observe(after, run_id="run", sequence=3)).status)
 
     def test_we_meet_again_multiple_costs_follow_existing_event_dispatch(self):
         frame=IroncladInteractionBridge().observe(we_meet(),run_id='run',sequence=1)

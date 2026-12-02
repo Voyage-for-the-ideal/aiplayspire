@@ -92,7 +92,6 @@ class CandidatePolicyTests(unittest.TestCase):
     def test_only_elite_and_boss_get_double(self):
         for room in ("MonsterRoomElite", "MonsterRoomBoss", "ELITE", "BOSS"):
             self.assertEqual(deployment_budget(room), (10000, 500))
-            self.assertEqual(deployment_budget(room, "legacy"), (5000, 250))
         for room in ("MonsterRoom", "EventRoom", None, "BurningEliteMapSymbol"):
             self.assertEqual(deployment_budget(room), (5000, 250))
 
@@ -218,21 +217,19 @@ class LayeredNativeTests(unittest.TestCase):
         short = self.search(state, 1)
         self.assertEqual(short["metrics"]["expanded_nodes"], 1)
 
-    def ranks(self, state, candidate):
+    def ranks(self, state):
         result = execute_worker(fixtures.EXE, state, 500, 500, "strategy",
-                                metadata={"search_policy": "layered-v1" if candidate else "legacy"})
+                                metadata={"search_policy": "layered-v1"})
         self.assertTrue(result["supported"], result)
         return {(a["type"], a["source"], a["target"]):a["priority"] for a in result["actions"]}
 
     def test_ironclad_preserves_candidates_and_prepares_block(self):
         state = self.state(role="IRONCLAD", hand=[self.card("Body Slam"), self.card("Defend_R"),
                                                   self.card("Dark Embrace")])
-        before, after = self.ranks(state, False), self.ranks(state, True)
-        self.assertEqual(before.keys(), after.keys())
-        for key, score in before.items():
-            if key[1] == 1 and key[0] == 0:
-                self.assertGreater(after[key], score)
-        self.assertNotEqual(before, after)
+        ranks = self.ranks(state)
+        self.assertEqual({(kind, source) for kind, source, _ in ranks if kind == 0}, {(0,0),(0,1),(0,2)})
+        self.assertGreater(next(v for (kind, i, _), v in ranks.items() if kind == 0 and i == 1),
+                           next(v for (kind, i, _), v in ranks.items() if kind == 0 and i == 0))
 
     def test_defect_prioritizes_turbo_when_energy_is_short(self):
         hands = [[self.card("Turbo", cost=0), self.card("Strike_B")],
@@ -240,6 +237,6 @@ class LayeredNativeTests(unittest.TestCase):
         values = []
         for hand in hands:
             state = self.state(role="DEFECT", hand=hand)
-            ranks = self.ranks(state, True)
+            ranks = self.ranks(state)
             values.append([v for (kind, source, _),v in ranks.items() if kind == 0 and source == 0][0])
         self.assertLess(values[0], values[1])

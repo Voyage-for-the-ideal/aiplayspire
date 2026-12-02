@@ -75,6 +75,19 @@ class FetchGridTests(unittest.TestCase):
         self.assertEqual(played['expected_card_uuids']['exhaust_pile'][-2:],[p['card_in_use']['uuid'],picked])
         self.assertEqual(played['expected_after']['monsters'][0]['hp'],result['projection']['monsters'][0]['hp']-12)
 
+    def test_omniscience_survivor_exposes_one_mandatory_hand_pick(self):
+        s=fetch_grid('Omniscience')['combat']['snapshot'];p=s['player_state']
+        target=s['grid_card_select_screen_state']['group_cards'][-1];uid=target['uuid']
+        for card in (target,next(c for c in p['draw_pile'] if c['uuid']==uid)):
+            card.update(card_id='Survivor',base_block=8,target_enum_ordinal=2)
+        out=self.runop(s,'predict',len(s['grid_card_select_screen_state']['group_cards'])-1)
+        self.assertTrue(out['supported'],out)
+        self.assertEqual(out['expected_screen'],'HAND_SELECT')
+        picker=out['expected_menu_picker']
+        self.assertEqual((picker['kind'],picker['purpose'],picker['count'],picker['source_uuid']),
+                         ('hand','discard',1,uid))
+        self.assertEqual([c['uuid'] for c in picker['options']],[c['uuid'] for c in p['hand']])
+
     def test_omniscience_vault_clears_the_pending_purge_copy(self):
         s=fetch_grid('Omniscience')['combat']['snapshot'];p=s['player_state'];v=s['grid_card_select_screen_state']
         target=v['group_cards'][0];uid=target['uuid']

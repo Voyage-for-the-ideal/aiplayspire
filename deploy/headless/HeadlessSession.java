@@ -115,6 +115,8 @@ public final class HeadlessSession {
                         if(insertion!=null)lastExecuted.put("combat_card_insertion",insertion);
                         var selection=kernel.takeObservedSelection();
                         if(selection!=null)lastExecuted.put("combat_selection_commit",selection);
+                        var meditate=kernel.takeObservedMeditate();
+                        if(meditate!=null)lastExecuted.put("meditate_resolution",meditate);
                     } else if(!operation.equals("state"))throw new IllegalArgumentException("unknown_operation");
                 } catch(Throwable error) { if(actionStarted)poisoned=true;throw error; }
                 Map<String,Object> observation=state(kernel);

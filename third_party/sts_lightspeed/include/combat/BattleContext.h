@@ -72,9 +72,11 @@ namespace sts {
         bool headlessSettledExhaust = false; // driver waits for cost-changing exhaust effects
 
         // Source action waiting *after* Headbutt cleanup when its discard grid opens.
-        enum class HeadbuttTail { NONE, PLATED, GUARDIAN, FLIGHT, MALLEABLE, MALLEABLE_REACTIVE };
+        enum class HeadbuttTail { NONE, PLATED, GUARDIAN, FLIGHT, MALLEABLE, MALLEABLE_REACTIVE, CURL_UP, LAGAVULIN_WAKE };
         HeadbuttTail headbuttTail=HeadbuttTail::NONE;
+        bool headbuttGremlinHorn=false;
         void enqueueHeadbuttTail(int target,HeadbuttTail kind);
+        void enqueueHeadbuttGremlinHorn();
         Random headlessRng;
         // end for debugging purposes
 
@@ -119,6 +121,8 @@ namespace sts {
         static constexpr int WRAITH_BEFORE_FLEX = 5;
         static constexpr int BOMB_AFTER_RETAIN_1 = 6;
         static constexpr int WRAITH_BEFORE_RETAIN = 9;
+        static constexpr int TONGS_BEFORE_POCKETWATCH = 10;
+        std::array<RelicId,3> headlessSkillRelics{RelicId::INVALID,RelicId::INVALID,RelicId::INVALID};
         void updatePowerOrderOnNewApplication(PlayerStatus added);
 
         BattleContext() = default;
@@ -161,6 +165,7 @@ namespace sts {
 
         void onUseStatusOrCurseCard();
         void onAfterUseCard();
+        void refreshHeadlessCorruptionHand(int count);
 
         void setState(InputState state);
         void addToTop(const Action &a);
@@ -213,7 +218,7 @@ namespace sts {
         [[nodiscard]] int calculateCardDamage(const CardInstance &card, int targetIdx, int baseDamage) const;
         [[nodiscard]] int calculateCardBlock(int baseBlock) const;
 
-        void queuePurgeCard(const CardInstance &c, int target);
+        void queuePurgeCard(const CardInstance &c, int target, bool outsideLimbo=false);
         void addPurgeCardToCardQueue(const CardQueueItem &item); // not really the front but hey
         void noOpRollMove(); // called by monsters to manipulate the aiRng counter when their rollMove function doesn't do anything
 

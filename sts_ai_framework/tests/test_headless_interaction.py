@@ -128,6 +128,13 @@ def we_meet_after(source,button,relic='Anchor',counter=-1):
 
 
 class EventBridgeTest(unittest.TestCase):
+    def test_opening_heal_applies_magic_flower_per_action_and_respects_bloom(self):
+        from sts_ai_framework.headless.event_receipts import _combat_opening_heal
+        relics={'Blood Vial','Pantograph','Magic Flower'}
+        self.assertEqual(_combat_opening_heal(relics),3)
+        self.assertEqual(_combat_opening_heal(relics,boss=True),40)
+        self.assertEqual(_combat_opening_heal(relics|{'Mark of the Bloom'},boss=True),0)
+
     def test_drug_dealer_transform_opens_generic_two_card_grid(self):
         source=event(effects=[{'type':'select_cards','purpose':'TRANSFORM','count':2},
                               {'type':'random_transform','count':2}],phase='0',followup='GRID')
@@ -812,6 +819,19 @@ class EventBridgeTest(unittest.TestCase):
 
 
 class ShopBridgeTest(unittest.TestCase):
+    def test_card_purchase_accounts_for_ceramic_fish_exactly(self):
+        source=shop()
+        source['player']['relics'].append({'id':'CeramicFish','name':'Ceramic Fish','counter':-1})
+        bridge=IroncladInteractionBridge()
+        plan=choose(bridge,state_frame(bridge,source),1)
+        after=copy.deepcopy(source)
+        after['interaction']['shop']['items'][0]['sold_out']=True
+        after['player']['masterDeck'].append(card(9,id='Bash',type='ATTACK',timesUpgraded=0))
+        after['player']['gold']-=20-9
+        self.assertEqual(verify_effect(plan,state_frame(bridge,after,1)).status,'APPLIED')
+        after['player']['gold']+=1
+        self.assertEqual(verify_effect(plan,state_frame(bridge,after,2)).status,'UNVERIFIED')
+
     def test_local_purge_cancel_has_no_native_action(self):
         bridge = IroncladInteractionBridge(); before = state_frame(bridge, shop())
         virtual = bridge.enter_purge_intent(choose(bridge, before), before)
@@ -1080,6 +1100,19 @@ class SelectionBridgeTest(unittest.TestCase):
             if purpose == "transform": after["player"]["masterDeck"] = [card(15, id="Bash")]
             else: after["player"]["masterDeck"].append(card(15))
             self.assertEqual(verify_effect(plan, state_frame(bridge, after, 1)).status, "APPLIED")
+
+    def test_duplicate_accepts_uncalculated_combat_values_but_keeps_persistent_stats(self):
+        bridge = IroncladInteractionBridge()
+        original = card(id='Genetic Algorithm', type='SKILL', baseBlock=7, block=7, damage=0, misc=7)
+        source = selection("duplicate", options=[original], auto_confirm=True)
+        source['player']['masterDeck'] = [original]
+        plan = choose(bridge, state_frame(bridge, source))
+        after = raw('MAP')
+        copied = dict(original, uuid=card(15)['uuid'], damage=-1, block=-1)
+        after['player']['masterDeck'] = [original, copied]
+        self.assertEqual(verify_effect(plan, state_frame(bridge, after, 1)).status, 'APPLIED')
+        after['player']['masterDeck'][1] = dict(copied, baseBlock=8)
+        self.assertEqual(verify_effect(plan, state_frame(bridge, after, 2)).status, 'UNVERIFIED')
 
 
 class GuardBridgeTest(unittest.TestCase):

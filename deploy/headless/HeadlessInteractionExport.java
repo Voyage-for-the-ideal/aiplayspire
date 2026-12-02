@@ -752,7 +752,8 @@ public final class HeadlessInteractionExport {
                         action.equals("WarcryAction") || action.equals("PutOnDeckAction") ? "topdeck" : action.equals("DualWieldAction") ? "duplicate_combat" :
                         action.equals("ForethoughtAction") && "Forethought".equals(HeadlessCombatExport.singleHandSource()) ? "forethought" :
                         action.equals("NightmareAction") && "Night Terror".equals(HeadlessCombatExport.singleHandSource()) ? "nightmare" :
-                        action.contains("Exhaust") ? "exhaust" : action.equals("GamblingChipAction") ? "gamble" : action.contains("Discard") ? "discard" : action.contains("Retain") ? "retain" : "unknown";
+                        action.contains("Exhaust") || action.equals("RecycleAction") && "Recycle".equals(HeadlessCombatExport.singleHandSource()) ? "exhaust" :
+                        action.equals("GamblingChipAction") ? "gamble" : action.contains("Discard") ? "discard" : action.contains("Retain") ? "retain" : "unknown";
                 boolean any = flag(h, "anyNumber") || h.upTo;
                 selection = object("kind", "hand", "purpose", purpose, "count", h.numCardsToSelect,
                         "locked", false, "can_confirm", any || h.canPickZero && h.selectedCards.size() == 0 || h.selectedCards.size() == h.numCardsToSelect,

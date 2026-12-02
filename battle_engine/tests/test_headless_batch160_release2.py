@@ -31,16 +31,19 @@ class ShieldGremlinReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(HeadlessContractError, "Shield Gremlin"):
             _private_match({}, s)
 
-    def test_hovering_kite_latch_resets_only_at_end_turn(self):
+    def test_hovering_kite_removes_only_native_tracked_field_from_private_guard(self):
         s = combat_raw(role='THE_SILENT')["combat"]["snapshot"]
         relic={'relic_id':'HoveringKite','counter':-1,
                '_private':{'HoveringKite.triggeredThisTurn':False}}
         s['player_state']['relics'].append(relic)
-        before={'relic:HoveringKite':{'HoveringKite.triggeredThisTurn':True}}
-        self.assertTrue(_private_match(before,s,{'type':'END'}))
-        self.assertFalse(_private_match(before,s,{'type':'CARD'}))
+        self.assertTrue(_private_match({},s))
         relic['_private']['HoveringKite.triggeredThisTurn']=True
-        self.assertFalse(_private_match(before,s,{'type':'END'}))
+        self.assertTrue(_private_match({},s))
+        relic['_private']['HoveringKite.unmapped']=True
+        self.assertFalse(_private_match({},s))
+        relic['_private']['HoveringKite.triggeredThisTurn']=1
+        with self.assertRaisesRegex(HeadlessContractError, 'triggeredThisTurn'):
+            _private_match({},s)
 
 
 @unittest.skipUnless(EXE.is_file(), "Build the native worker")
@@ -111,10 +114,12 @@ class HeadlessRelease2CombatTests(unittest.TestCase):
         r = self.predict()
         self.assertEqual(r["expected_card_uuids"]["hand"], [str(UUID(int=i)) for i in (102, 103)])
 
-    def test_anger_copy_has_permanent_combat_cost_and_fresh_identity(self):
-        self.p["hand"] = [card("Anger", 101, 1, cost_for_turn=0)]
+    def test_anger_copy_keeps_combat_and_turn_costs_and_gets_fresh_identity(self):
+        self.p["hand"] = [card("Anger", 101, 2, cost_for_turn=0)]
         r = self.predict()
-        self.assertEqual([(c["cost"], c["turn_cost"]) for c in r["expected_after"]["discard_pile"]], [(1, 1), (1, 1)])
+        # a15v4pilot01: the generated copy retains the temporary discount;
+        # the played original's Soul clears its temporary cost.
+        self.assertEqual([(c["cost"], c["turn_cost"]) for c in r["expected_after"]["discard_pile"]], [(2, 0), (2, 2)])
         self.assertEqual(r["expected_card_uuids"]["discard_pile"], [None, str(UUID(int=101))])
 
     def test_medical_kit_sets_exhaust_flag_on_the_card(self):
@@ -162,6 +167,18 @@ class HeadlessRelease2CombatTests(unittest.TestCase):
         result = self.predict("POTION", potion_index=0, monster_index=-1)
         self.assertEqual(result["expected_after"]["monsters"][0]["hp"], 44)
         self.assertEqual(result["expected_card_uuids"]["discard_pile"], [str(UUID(int=i)) for i in (103, 102, 101)])
+
+    def test_distilled_chaos_vault_settles_remaining_cards_without_playing_them(self):
+        self.p['chosen_class_name']='WATCHER'
+        self.p['potions'][0].update(id='DistilledChaos')
+        self.p['hand']=[]
+        self.p['draw_pile']=[card('Defend_P',i) for i in range(100,106)]+[
+            card('TalkToTheHand',106),card('Tantrum',107),card('Vault',108,3)]
+        r=self.predict('POTION',potion_index=0,monster_index=-1)
+        self.assertEqual(r['expected_after']['turn'],self.s['turn']+1)
+        self.assertEqual(r['expected_after']['monsters'][0]['hp'],self.ms[0]['creature']['current_health'])
+        self.assertEqual(r['expected_card_uuids']['exhaust_pile'],[str(UUID(int=i)) for i in (108,106)])
+        self.assertIn(str(UUID(int=107)),r['expected_card_uuids']['hand']+r['expected_card_uuids']['draw_pile'])
 
     def test_essence_of_darkness_evoke_uses_hp_after_previous_evoke(self):
         self.p["chosen_class_name"] = "DEFECT"

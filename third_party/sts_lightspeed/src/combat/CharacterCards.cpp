@@ -286,7 +286,7 @@ bool sts::useCharacterCard(BattleContext &bc) {
             if(b.curCardQueueItem.card.uniqueId==id)b.curCardQueueItem.card.specialData-=2;
             // Double Tap/Duplication copies share the UUID and wait in the
             // card queue, so ModifyDamageAction also reaches the next replay.
-            if(!b.cardQueue.isEmpty() && b.cardQueue.front().card.uniqueId==id)
+            if(!b.cardQueue.isEmpty() && !b.cardQueue.front().copyOutsideLimbo && b.cardQueue.front().card.uniqueId==id)
                 b.cardQueue.front().card.specialData-=2;
             for(int i=0;i<b.cards.cardsInHand;++i)if(b.cards.hand[i].uniqueId==id)b.cards.hand[i].specialData-=2;
             for(auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})
@@ -303,7 +303,10 @@ bool sts::useCharacterCard(BattleContext &bc) {
     }
     case CardId::CONCLUDE:allHit(up?16:12);bc.addToBot({[](BattleContext &b){
         if(!b.endTurnQueued) {
-            if(b.headlessRngKnown)b.callEndTurnEarlySequence();
+            if(b.headlessRngKnown && !b.cardQueue.isEmpty()) {
+                b.energyWasted+=b.player.energy;
+                b.callEndTurnEarlySequence();
+            }
             else b.endTurn();
         }
     }});break;
@@ -336,7 +339,10 @@ bool sts::useCharacterCard(BattleContext &bc) {
             if (b.headlessRngKnown && b.player.hasRelic<R::UNCEASING_TOP>()
                     && !b.cards.cardsInHand && b.cardQueue.isEmpty())
                 b.addToBot(Actions::DrawCards(1));
-            b.endTurn();
+            // PressEndTurnButtonAction settles pending autoplay cards without
+            // playing them (e.g. the other two cards from Distilled Chaos).
+            if(b.headlessRngKnown)b.callEndTurnEarlySequence();
+            else b.endTurn();
         }});break;
     case CardId::ALPHA:bc.addToBot(Actions::MakeTempCardInDrawPile(CardInstance(CardId::BETA),1,true));break;
     case CardId::BETA:bc.addToBot(Actions::MakeTempCardInDrawPile(CardInstance(CardId::OMEGA),1,true));break;
@@ -344,7 +350,11 @@ bool sts::useCharacterCard(BattleContext &bc) {
     case CardId::CONJURE_BLADE: {
         int n=bc.curCardQueueItem.energyOnUse+(up?1:0)+(bc.player.hasRelic<R::CHEMICAL_X>()?2:0);
         CardInstance generated(CardId::EXPUNGER);generated.specialData=n;
-        bc.addToBot(Actions::MakeTempCardInDrawPile(generated,1,true));
+        if(bc.headlessRngKnown)bc.addToBot({[generated](BattleContext &b){
+            // ConjureBladeAction schedules the insertion behind on-use hooks.
+            b.addToBot(Actions::MakeTempCardInDrawPile(generated,1,true));
+        }});
+        else bc.addToBot(Actions::MakeTempCardInDrawPile(generated,1,true));
         if(!bc.curCardQueueItem.ignoreEnergyTotal && !bc.curCardQueueItem.freeToPlay && !c.freeToPlayOnce)bc.player.energy=0;
         break;
     }

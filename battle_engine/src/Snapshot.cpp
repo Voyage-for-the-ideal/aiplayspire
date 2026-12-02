@@ -8,20 +8,21 @@
 #include "sim/search/ActionEnumerator.h"
 #include "convert/BattleConverter.h"
 #include "game/Game.h"
-#include "sim/search/BattleScumSearcher2.h"
 #include "combat/MonsterSpawnObserver.h"
 #include <chrono>
+#include <cmath>
+#include <optional>
 #include <set>
 
 using namespace sts;
 namespace bridge {
 struct Session::Cache {
-    std::string owner,profile,mode,policy;bool tacticalOrdering=true; std::string dedup; Json expected,identities,pools,attributes;
+    std::string owner,profile;bool tacticalOrdering=true; Json expected,identities,pools,attributes;
     Json pathContext, expectedProjection;
     int cap=0;long budget=0;
     std::vector<search::Action> path;std::size_t offset=0;
 };
-Session::Session() : state(new Cache{}) {}
+Session::Session(LaneMemoryProbe probe) : state(new Cache{}),laneMemoryReached(std::move(probe)) {}
 Session::~Session() = default;
 namespace {
 Json layeredPathContext(const Json &snapshot,const std::array<int,5> &targets,bool exactRngSupported=false) {
@@ -52,6 +53,25 @@ Json cardAttributes(const Json &snapshot) {
     return result;
 }
 void require(bool ok, const std::string &reason) { if (!ok) throw Unsupported(reason); }
+const Json &sourceField(const Json &row,const std::string &name,const std::string &saved="") {
+    if(!saved.empty()) {
+        require(row.contains(saved),"missing_state:"+name);
+        return row.at(saved);
+    }
+    const auto it=row.find("_private");
+    require(it!=row.end() && it->is_object() && it->contains(name),"missing_state:"+name);
+    return it->at(name);
+}
+bool sourceFlag(const Json &row,const std::string &name,const std::string &saved="") {
+    const auto &v=sourceField(row,name,saved);
+    require(v.is_boolean(),"invalid_state:"+name);
+    return v.get<bool>();
+}
+int sourceCount(const Json &row,const std::string &name,const std::string &saved="") {
+    const auto &v=sourceField(row,name,saved);
+    require(v.is_number_integer() && v>=0 && v<=1000000,"invalid_state:"+name);
+    return v.get<int>();
+}
 Json cardView(const Json &c) {
     return {{"id",c.at("card_id")},{"upgrades",c.value("times_upgraded",c.value("upgraded",false)?1:0)},
         {"cost",c.at("cost")},{"turn_cost",c.at("cost_for_turn")},
@@ -133,9 +153,9 @@ Json convertPowers(const Json &powers,bool player,const std::string &owner="",bo
             // by its private latch below, and participates in the native key.
             continue;
         }
-        if(!player && owner=="AwakenedOne" && id=="Regenerate") {
+        if(!player && id=="Regenerate" && (headless || owner=="AwakenedOne")) {
             const auto &amount=p.at("amount");
-            require(amount.is_number_integer() && amount>0,"invalid_awakened_regenerate");
+            require(amount.is_number_integer() && amount>0 && amount<=127,"invalid_monster_regenerate");
             id="Regeneration";  // The native REGEN already heals each turn without decrement.
         }
         if(headless && !player && id=="Compulsive") {
@@ -154,22 +174,43 @@ Json convertPowers(const Json &powers,bool player,const std::string &owner="",bo
             require(headless && !player && owner=="Exploder" && amount.is_number_integer()
                 && amount>=1 && amount<=3,"invalid_explosive_power");
         }
+        if(id=="BackAttack") {
+            // Java's power only presents the marker; damage reads Surrounded
+            // and the player's actual facing, not this icon's presence.
+            require(!player && (owner=="SpireShield" || owner=="SpireSpear")
+                && p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_state:BackAttack");
+            continue;
+        }
         require(player ? getPlayerStatusFromId(id)!=PlayerStatus::INVALID :
             getMonsterStatusFromId(id)!=MonsterStatus::INVALID,"unknown_power:"+id);
         // These need additional private state with different SaveState/upstream schemas.
         static const std::set<std::string> extra={"Combust","Echo Form","Panache","TheBomb","Stasis"};
         const bool mappedCombust=headless && player && id=="Combust";
         const bool mappedPanache=headless && player && id=="Panache";
-        require(!extra.count(id) || mappedCombust || mappedPanache,"power_private_state:"+id);
+        const bool mappedEcho=headless && player && id=="Echo Form";
+        const bool mappedStasis=!player && owner=="BronzeOrb" && id=="Stasis";
+        require(!extra.count(id) || mappedCombust || mappedPanache || mappedEcho || mappedStasis,"power_private_state:"+id);
         Json q=p; q["id"]=id;
+        if(mappedStasis) {
+            require(p.contains("card") && p.at("card").is_object(),"missing_state:StasisPower.card");
+            require(p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_state:StasisPower.amount");
+            q["card"]=convertCard(p.at("card"));
+        }
+        if(mappedEcho) {
+            require(p.contains("_private") && p.at("_private").is_object()
+                    && p.at("_private").contains("EchoPower.cardsDoubledThisTurn"),"power_private_state:"+id);
+            const auto &n=p.at("_private").at("EchoPower.cardsDoubledThisTurn");
+            require(n.is_number_integer() && n>=0 && n<=127,"invalid_echo_double_count");
+            q["misc"]=n;
+        }
         if(mappedPanache) {
             const auto &damage=p.at("_private").at("PanachePower.damage");
             require(damage.is_number_integer() && damage>0 && damage<=32767 && p.at("amount").is_number_integer()
                 && p.at("amount")>=1 && p.at("amount")<=5,"invalid_panache_state");
             q["damage"]=damage;
         }
-        if(headless && player && id=="WrathNextTurnPower") {
-            require(p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_wrath_next_turn_marker");
+        if(headless && player && (id=="WrathNextTurnPower" || id=="EndTurnDeath")) {
+            require(p.at("amount").is_number_integer() && p.at("amount")==-1,"invalid_next_turn_marker:"+id);
             // A source marker with no numeric strength. Native stores its
             // presence as 1; the status bit still binds creation/removal.
             q["amount"]=1;
@@ -447,6 +488,11 @@ Json gamblerGuardKey(const Imported &imported) {
             key.push_back(Json::array({"headbutt-kunai-v1",1}));
         if(b.headbuttTail!=BattleContext::HeadbuttTail::NONE)
             key.push_back(Json::array({"headbutt-monster-tail-v1",int(b.headbuttTail),imported.monsterMap.at(b.curCardQueueItem.target)}));
+        if(b.headbuttGremlinHorn) {
+            const int slot=imported.headbuttDefeatedTarget>=0?imported.headbuttDefeatedTarget:
+                imported.monsterMap.at(b.curCardQueueItem.target);
+            key.push_back(Json::array({"headbutt-gremlin-horn-v1",slot,1,1}));
+        }
         if(!b.cardQueue.isEmpty()) {
             const auto q=b.cardQueue.orderedItems().front();
             require(b.cardQueue.size==1 && q.purgeOnUse && q.autoplay && q.ignoreEnergyTotal && !q.randomTarget &&
@@ -525,11 +571,16 @@ Imported importSnapshot(const Json &s) {
     if(headless)g["act"]=s.at("act_num");
     g["relics"]=Json::array();
     unsigned orangeBits=0;
+    bool emotionChipPending=false, hoveringKiteTriggered=false;
     for(const auto &r:p.at("relics")) {
         auto id=r.at("relic_id").get<std::string>();
         require(getRelicFromId(id)!=RelicId::INVALID,"unknown_relic:"+id);
         static const std::set<std::string> privateRelics={"Necronomicon","OrangePellets","Emotion Chip","Centennial Puzzle"};
-        if(headless && id=="Centennial Puzzle") {
+        if(headless && id=="Emotion Chip") {
+            emotionChipPending=sourceFlag(r,"EmotionChip.pulse");
+        } else if(id=="HoveringKite") {
+            hoveringKiteTriggered=sourceFlag(r,"HoveringKite.triggeredThisTurn",headless?"":"triggered_this_turn");
+        } else if(headless && id=="Centennial Puzzle") {
             const auto &used=r.at("_private").at("CentennialPuzzle.usedThisCombat");
             require(used.is_boolean(),"invalid_centennial_puzzle_latch");
         } else if(headless && id=="Necronomicon") {
@@ -554,6 +605,10 @@ Imported importSnapshot(const Json &s) {
         {"player",{{"energy",p.at("energy_panel_total_energy")},{"block",pc.at("current_block")},
         {"powers",convertPowers(pc.at("powers"),true,"",headless)},{"orb_slots",p.at("max_orbs")},{"orbs",Json::array()}}}};
     combat["times_damaged"]=p.value("damaged_this_combat",0);
+    if(std::any_of(pc.at("powers").begin(),pc.at("powers").end(),
+                   [](const Json &power){return power.at("power_id")=="Surrounded";})) {
+        combat["player"]["facing_left"]=sourceFlag(pc,"player.flipHorizontal","flip_horizontal");
+    }
     if(headless)for(const auto &r:p.at("relics"))if(r.at("relic_id")=="Centennial Puzzle")
         combat["centennial_puzzle_used_this_combat"]=r.at("_private").at("CentennialPuzzle.usedThisCombat");
     for(auto name:{"draw_pile","discard_pile","hand","exhaust_pile"}) {
@@ -564,7 +619,7 @@ Imported importSnapshot(const Json &s) {
         lightning+=o.at("lookup_key")=="Lightning"; frost+=o.at("lookup_key")=="Frost";
     }
     combat["lightning_channeled_this_combat"]=lightning; combat["frost_channeled_this_combat"]=frost;
-    combat["emotion_chip_pending"]=false; // Emotion Chip is explicitly gated above.
+    combat["emotion_chip_pending"]=emotionChipPending;
     int powers=0,attacks=0,skills=0;
     auto history=s.value("cards_played_this_turn_backup",Json::array());
     require(s.at("turn")==1 || (s.contains("cards_played_this_turn_backup") && s.contains("cards_played_this_turn")),"missing_combat_history");
@@ -612,6 +667,56 @@ Imported importSnapshot(const Json &s) {
             {"intent",m.at("intent_name")},{"powers",Json::array()}};
         for(auto name:{"move_base_damage","move_adjusted_damage","active_orbs"})if(m.contains(name))v[name]=m.at(name);
         const auto &mh=m.at("move_history");
+        if(id=="TimeEater" && (headless || m.contains("used_haste"))) {
+            const bool haste=sourceFlag(m,"TimeEater.usedHaste",headless?"":"used_haste");
+            const bool first=sourceFlag(m,"TimeEater.firstTurn",headless?"":"first_turn");
+            require(m.at("next_move")!=5 || haste,"conflicting_state:TimeEater.usedHaste");
+            v["miscInt"]=int(haste) | (first?2:0);
+            v["source_move_state"]=true;
+        }
+        if(id=="BronzeOrb" && (headless || m.contains("used_stasis"))) {
+            const bool used=sourceFlag(m,"BronzeOrb.usedStasis",headless?"":"used_stasis");
+            require(m.at("next_move")!=3 || used,"conflicting_state:BronzeOrb.usedStasis");
+            if(headless) require(sourceCount(m,"BronzeOrb.count")<=1,"invalid_state:BronzeOrb.count");
+            v["miscInt"]=int(used);
+            v["source_move_state"]=true;
+        }
+        if((id=="Donu" || id=="Deca") && (headless || m.contains("is_attacking"))) {
+            const bool attacking=sourceFlag(m,id+".isAttacking",headless?"":"is_attacking");
+            require(m.at("next_move")== (attacking?0:2),"conflicting_state:"+id+".isAttacking");
+            v["miscInt"]=int(attacking);
+            v["source_move_state"]=true;
+        }
+        if(id=="TheCollector" && headless) {
+            const bool initial=sourceFlag(m,"TheCollector.initialSpawn");
+            const bool ult=sourceFlag(m,"TheCollector.ultUsed");
+            const int turns=sourceCount(m,"TheCollector.turnsTaken");
+            require(initial==(m.at("next_move")==1) && initial==(turns==0)
+                && (m.at("next_move")!=4 || (!ult && turns>=3)),"conflicting_state:TheCollector");
+            v["miscInt"]=(turns<<2) | int(initial) | (ult?2:0);
+            v["source_move_state"]=true;
+        }
+        if((id=="SpireShield" || id=="SpireSpear" || id=="CorruptHeart") && (headless || m.contains("move_count"))) {
+            const int count=sourceCount(m,id+".moveCount",headless?"":"move_count");
+            const auto move=m.at("next_move");
+            if(id=="CorruptHeart") {
+                const int buffs=sourceCount(m,"CorruptHeart.buffCount",headless?"":"buff_count");
+                const bool first=sourceFlag(m,"CorruptHeart.isFirstMove",headless?"":"is_first_move");
+                require(!first && (count==0 ? move==3 : count%3==0 ? move==4 : (move==1 || move==2)),
+                    "conflicting_state:CorruptHeart.moveCount");
+                v["heart_buff_count"]=buffs;
+            } else {
+                require(count>0 && (id=="SpireShield"
+                    ? (count%3==0 ? move==3 : (move==1 || move==2))
+                    : (count%3==2 ? move==3 : (move==1 || move==2))),"conflicting_state:"+id+".moveCount");
+            }
+            v["miscInt"]=count;
+            v["source_move_state"]=true;
+        }
+        if(headless && id=="TorchHead") {
+            const auto &timer=sourceField(m,"TorchHead.fireTimer");
+            require(timer.is_number() && std::isfinite(timer.get<double>()),"invalid_state:TorchHead.fireTimer");
+        }
         if(headless && (id=="Looter" || id=="Mugger")) {
             const auto &value=m.at("_private").at(id+".stolenGold");
             require(value.is_number_integer() && value.get<int>()>=0,"invalid_thief_stolen_gold");
@@ -733,7 +838,19 @@ Imported importSnapshot(const Json &s) {
     BattleConverter converter; result.battle=converter.convertFromJson({{"game_state",g}},result.monsterMap.data(),headless);
     auto &bc=result.battle;
     if(headless)bc.player.orangePelletsCardTypesPlayed=orangeBits;
+    bc.player.hoveringKiteTriggered=hoveringKiteTriggered;
+    if(headless)bc.player.lastDamageTaken=emotionChipPending ? 1 : 0;
     if(headless) {
+        // Prismatic Shard gives non-Defect characters orb slots and history.
+        bc.player.lightningChanneled=lightning;
+        bc.player.frostChanneled=frost;
+        for(const auto &relic:p.at("relics")) if(relic.at("relic_id")=="Art of War") {
+            const auto &fields=relic.at("_private");
+            const auto &gain=fields.at("ArtOfWar.gainEnergyNext"), &first=fields.at("ArtOfWar.firstTurn");
+            require(gain.is_boolean() && first.is_boolean(),"invalid_art_of_war_latches");
+            bc.player.artOfWarGainEnergyNext=gain.get<bool>();
+            bc.player.artOfWarFirstTurn=first.get<bool>();
+        }
         for(const auto &relic:p.at("relics")) if(relic.at("relic_id")=="Pen Nib") {
             const auto &counter=relic.at("counter");
             require(counter.is_number_integer() && counter.get<int>()>=0 && counter.get<int>()<=9,"invalid_pen_nib_counter");
@@ -780,7 +897,7 @@ Imported importSnapshot(const Json &s) {
     if(headless)for(int slot=0;slot<bc.monsters.monsterCount;++slot)
         if(bc.monsters.arr[slot].id==MonsterId::HEXAGHOST)bc.monsters.arr[slot].uniquePower1=room.at("monster_data").at(result.monsterMap[slot]).at("burn_upgraded").get<bool>();
     if(headless)for(int slot=0;slot<bc.monsters.monsterCount;++slot)
-        if(bc.monsters.arr[slot].id==MonsterId::GREMLIN_LEADER)
+        if(bc.monsters.arr[slot].id==MonsterId::GREMLIN_LEADER || bc.monsters.arr[slot].id==MonsterId::THE_COLLECTOR)
             bc.monsters.arr[slot].buff<MS::MINION_LEADER>(); // Vanilla die() orders all remaining minions to flee.
     if(headless)for(int slot=0;slot<bc.monsters.monsterCount;++slot) {
         auto &m=bc.monsters.arr[slot];
@@ -871,7 +988,21 @@ Imported importSnapshot(const Json &s) {
     }
     if (headless) {
         size_t i=0;
+        bool sawTongs=false;
+        std::size_t skillRelicCount=0;
+        for(const auto &relic:p.at("relics")) {
+            const auto &id=relic.at("relic_id");
+            const auto kind=id=="InkBottle"?R::INK_BOTTLE:id=="Letter Opener"?R::LETTER_OPENER:
+                            id=="OrangePellets"?R::ORANGE_PELLETS:R::INVALID;
+            if(kind!=R::INVALID) {
+                require(skillRelicCount<bc.headlessSkillRelics.size(),"duplicate_skill_relic");
+                bc.headlessSkillRelics[skillRelicCount++]=kind;
+            }
+        }
         for (const auto &relic:p.at("relics")) {
+            if(relic.at("relic_id")=="WarpedTongs")sawTongs=true;
+            if(relic.at("relic_id")=="Pocketwatch" && sawTongs)
+                bc.miscBits.set(BattleContext::TONGS_BEFORE_POCKETWATCH);
             const auto &id=relic.at("relic_id");
             for (const auto kind:{R::SUNDIAL,R::MELANGE,R::THE_ABACUS}) {
                 if (id!=relicIds[static_cast<int>(kind)]) continue;
@@ -919,6 +1050,31 @@ Imported importSnapshot(const Json &s) {
     bc.player.energyPerTurn=p.at("energy_manager_energy").get<int>();
     bc.player.cardDrawPerTurn=p.at("game_hand_size").get<int>();
     restoreCards(bc,p);
+    if(headless) {
+        std::set<std::string> used;
+        for(const auto *pile:{"hand","draw_pile","discard_pile","exhaust_pile"})
+            for(const auto &c:p.at(pile))if(c.contains("uuid") && c.at("uuid").is_string())
+                used.insert(c.at("uuid").get<std::string>());
+        for(int i=0;i<bc.monsters.monsterCount;++i) {
+            const auto &orb=bc.monsters.arr[i];
+            if(orb.id!=MonsterId::BRONZE_ORB)continue;
+            const auto &row=room.at("monster_data").at(result.monsterMap.at(i));
+            if(bc.encounter==MonsterEncounter::AUTOMATON || std::any_of(combat["monsters"].begin(),combat["monsters"].end(),
+                    [](const Json &m){return m.at("id")=="BronzeAutomaton";}))
+                require(i%2==0 && i<=2 && sourceCount(row,"BronzeOrb.count")==i/2,"conflicting_state:BronzeOrb.count");
+            bool hasCard=false;
+            for(const auto &power:row.at("creature").at("powers"))if(power.at("power_id")=="Stasis" && orb.isTargetable()) {
+                const auto &card=power.at("card");
+                require(!hasCard && (orb.miscInfo&1) && card.contains("uuid") && card.at("uuid").is_string()
+                    && !card.at("uuid").get_ref<const std::string &>().empty()
+                    && used.insert(card.at("uuid").get<std::string>()).second,"invalid_state:StasisPower.card.uuid");
+                auto &held=bc.cards.stasisCards.at(std::min(1,i));
+                held=snapshotCard(card,held.uniqueId);
+                result.selectionIdentities[held.uniqueId]=card.at("uuid");
+                hasCard=true;
+            }
+        }
+    }
     if(headless && bc.masterDeckKnown)for(std::size_t j=0;j<bc.masterDeck.size();++j) {
         auto &master=bc.masterDeck[j];
         if(master.id!=CardId::RITUAL_DAGGER && master.id!=CardId::GENETIC_ALGORITHM)continue;
@@ -947,6 +1103,10 @@ Json Session::search(const Json &request) {
         if(cache.owner==request.value("session_id",std::string()))cache=Cache{};
         return {{"supported",true}};
     }
+    const auto policy=request.value("search_policy",std::string("layered-v1"));
+    require(policy=="layered-v1","unknown_search_policy");
+    require(request.value("search_mode",std::string("turn"))=="turn","unknown_search_mode");
+    require(request.value("dedup_mode",std::string("default"))=="default","unknown_dedup_mode");
     const int segment=request.value("segment_length",1);
     require(segment==1 || segment==2 || segment==4,"invalid_segment_length");
     auto start=std::chrono::steady_clock::now();
@@ -976,9 +1136,8 @@ Json Session::search(const Json &request) {
         std::vector<search::Action> actions;search::ActionEnumerationOptions options;
         search::enumerateActions(bc,options,true,actions);
         Json ranks=Json::array();
-        const bool layered=request.value("search_policy",std::string("legacy"))=="layered-v1";
         for(const auto &a:actions)ranks.push_back({{"type",int(a.getActionType())},{"source",a.getSourceIdx()},
-            {"target",a.getTargetIdx()},{"priority",layered?layeredPriority(bc,a):priority(bc,a)}});
+            {"target",a.getTargetIdx()},{"priority",layeredPriority(bc,a)}});
         Json selections=Json::array();
         for(int i=0;i<bc.cards.cardsInHand;++i){Json scores=Json::array();
             for(auto purpose:{search::SelectionPurpose::DISCARD,search::SelectionPurpose::EXHAUST,
@@ -1020,42 +1179,57 @@ Json Session::search(const Json &request) {
         for(const auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})for(const auto &c:*pile)add(c);
         return valid?result:Json();
     };
-    std::map<int,Json> currentIds;
+    std::map<int,Json> currentIds=imported.selectionIdentities;
     auto remember=[&](const auto &range,const Json &cards) {int i=0;for(const auto &c:range)currentIds[c.uniqueId]=cards.at(i++).value("uuid",Json());};
     if(imported.selectionScreen.empty()) {
         for(int i=0;i<bc.cards.cardsInHand;++i)currentIds[bc.cards.hand[i].uniqueId]=player.at("hand").at(i).value("uuid",Json());
         remember(bc.cards.drawPile,player.at("draw_pile"));remember(bc.cards.discardPile,player.at("discard_pile"));remember(bc.cards.exhaustPile,player.at("exhaust_pile"));
-    } else currentIds=imported.selectionIdentities;
+    }
+    auto stasisUuids=[&](const Imported &state) {
+        Json ids=Json::object();
+        for(int i=0;i<state.battle.monsters.monsterCount;++i) {
+            const auto &orb=state.battle.monsters.arr[i];
+            if(orb.id!=MonsterId::BRONZE_ORB || !orb.isTargetable() || !orb.hasStatus<MS::STASIS>())continue;
+            const auto &card=state.battle.cards.stasisCards.at(std::min(1,i));
+            require(state.monsterMap.at(i)>=0 && currentIds.count(card.uniqueId),"missing_stasis_source_identity");
+            ids[std::to_string(state.monsterMap.at(i))]=currentIds.at(card.uniqueId);
+        }
+        return ids;
+    };
     auto owner=request.value("session_id",std::string());auto profile=request.value("search_profile",std::string("BALANCED"));
-    auto mode=request.value("search_mode",std::string("turn"));
-    const auto policy=request.value("search_policy",std::string("legacy"));
-    const auto dedup=request.value("dedup_mode",std::string("default"));
-    require(dedup=="default" || (dedup=="new_turn" && policy=="legacy" && mode=="turn"),"unknown_dedup_mode");
     const bool tacticalOrdering=request.value("tactical_ordering",true);
-    int cap=std::clamp(request.value("max_expansions",15000),1,1000000);const long requestedBudget=request.value("timeout_ms",2000L);
-    const long budget=requestedBudget==0?0:std::clamp(requestedBudget,1L,90000L);
+    int cap=std::clamp(request.value("max_expansions",15000),1,1000000);
+    const long requestedBudget=request.value("timeout_ms",2000L);
+    require(requestedBudget>0,"positive_search_timeout_required");
+    const long budget=std::min(requestedBudget,90000L);
     require(profile=="FAST" || profile=="BALANCED" || profile=="DEEP","unknown_search_profile");
-    require(mode=="turn" || mode=="mcts","unknown_search_mode");
-    require(policy=="legacy" || (policy=="layered-v1" && mode=="turn"),"unknown_search_policy");
-    require(budget!=0 || (policy=="legacy" && mode=="turn"),"unlimited_time_requires_legacy_turn_search");
+    std::int64_t laneMemoryLimit=0;
+    std::function<bool()> memoryLimitReached;
+    if(const auto limit=request.find("lane_memory_soft_limit_bytes");limit!=request.end()) {
+        require(limit->is_number_integer(),"invalid_lane_memory_soft_limit");
+        laneMemoryLimit=limit->get<std::int64_t>();
+        require(laneMemoryLimit>0,"invalid_lane_memory_soft_limit");
+        require(request.value("operation",std::string())=="search","lane_memory_limit_requires_search");
+        require(bool(laneMemoryReached),"lane_memory_guard_unavailable");
+        memoryLimitReached=[this,laneMemoryLimit]{return laneMemoryReached(laneMemoryLimit);};
+    }
     auto pools=snapshot.value("_combat_card_pools",Json());auto ids=identity(bc,currentIds);auto key=stateKey(bc);auto attributes=cardAttributes(snapshot);
-    const bool layered=policy=="layered-v1";
-    const auto pathContext=layered?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
-    const bool layeredReuse=layered && request.value("operation",std::string("search"))=="search" &&
+    const auto pathContext=layeredPathContext(snapshot,imported.monsterMap,headless);
+    const bool pathReuse= request.value("operation",std::string("search"))=="search" &&
         request.value("reuse_path",true) && !pathContext.is_null();
-    const bool reusable=layered?layeredReuse:!headless;
-    bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile && cache.mode==mode && cache.policy==policy &&
-        cache.dedup==dedup && cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
+    const bool reusable=!memoryLimitReached && pathReuse;
+    bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile &&
+        cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
         !key.is_null() && key==cache.expected && !ids.is_null() && ids==cache.identities && cache.attributes==attributes && cache.offset<cache.path.size();
-    if(hit && layered)hit=cache.pathContext==pathContext && cache.expectedProjection==imported.before &&
+    if(hit)hit=cache.pathContext==pathContext && cache.expectedProjection==imported.before &&
         cache.path[cache.offset].isValidAction(bc);
     Json cacheDiff;
     if(request.value("debug_keys",false) && cache.owner==owner)cacheDiff={{"state",Json::diff(cache.expected,key)},{"identity",Json::diff(cache.identities,ids)}};
     int expansions=0,duplicates=0;std::string stop="PATH_CACHE";
     TurnSearchResult effort;
     if(!hit) {
-        cache=Cache{};cache.owner=owner;cache.profile=profile;cache.mode=mode;cache.pools=pools;cache.attributes=attributes;
-        cache.policy=policy;cache.dedup=dedup;cache.tacticalOrdering=tacticalOrdering;
+        cache=Cache{};cache.owner=owner;cache.profile=profile;cache.pools=pools;cache.attributes=attributes;
+        cache.tacticalOrdering=tacticalOrdering;
         cache.cap=cap;cache.budget=budget;
         if(request.value("operation",std::string())=="predict") {
             const auto &forced=request.at("command");const std::string type=forced.at("type");
@@ -1089,16 +1263,53 @@ Json Session::search(const Json &request) {
             }
             search::Action chosen(kind,index,target);require(chosen.isValidAction(bc),"invalid_prediction_action");
             cache.path={chosen};stop="PREDICT_ONLY";
-        } else if(mode=="mcts") {
-            search::BattleScumSearcher2 solver(bc);solver.allowPotions=true;solver.allowRootPotions=true;solver.search(cap,budget);
-            cache.path=solver.bestActionSequence;expansions=int(solver.root.simulationCount);stop=solver.stopReason;
         } else {
-            effort=policy=="layered-v1"?layeredTurnSearch(bc,cap,budget,tacticalOrdering):turnSearch(bc,cap,budget,profile,dedup=="new_turn");
+            effort=layeredTurnSearch(bc,cap,budget,tacticalOrdering,memoryLimitReached);
             cache.path=std::move(effort.path);expansions=effort.expansions;duplicates=effort.duplicates;stop=effort.reason;
         }
     }
     require(cache.offset<cache.path.size(),"search_no_action");
     auto action=cache.path[cache.offset];require(action.isValidAction(bc),"invalid_search_action");
+    std::optional<Imported> landing;
+    if(headless && request.value("operation",std::string("search"))=="search" && segment==1) {
+        auto probe=[&](const search::Action &candidate) -> std::optional<Imported> {
+            Imported trial=imported;
+            try {
+                executeImported(trial,candidate);
+                if(trial.battle.inputState==InputState::CARD_SELECT) {
+                    gamblerSelection(trial.battle,currentIds,trial.monsterMap,trial.headbuttDefeatedTarget);
+                    gamblerGuardKey(trial);
+                }
+                return trial;
+            } catch(const Unsupported &error) {
+                // Skip only a known, speculative continuation mismatch. A
+                // corrupt import or a bad explicit prediction still fails.
+                const std::string reason=error.what();
+                if(reason!="headbutt_unsupported_replay_queue" && reason!="fetch_autoplay_queued_item")throw;
+                return std::nullopt;
+            }
+        };
+        landing=probe(action);
+        if(!landing) {
+            search::ActionEnumerationOptions options;
+            options.allowRootPotions=true;
+            std::vector<search::Action> candidates;
+            search::enumerateActions(bc,options,true,candidates);
+            int best=0;
+            for(const auto &candidate:candidates) {
+                if(candidate.getActionType()==search::ActionType::POTION && candidate.getTargetIdx()>5)continue;
+                auto trial=probe(candidate);
+                if(!trial || trial->battle.undefinedBehaviorEvoked ||
+                   (trial->battle.outcome==Outcome::UNDECIDED && decisionScreen(trial->battle)=="UNSUPPORTED"))continue;
+                int score=evaluate(bc,trial->battle).total();
+                if(!landing || score>best) {
+                    action=candidate;best=score;landing=std::move(trial);
+                }
+            }
+            require(landing.has_value(),"search_no_supported_boundary");
+            cache.path={action};cache.offset=0;hit=false;stop="SUPPORTED_BOUNDARY_FALLBACK";
+        }
+    }
     Json cmd;
     switch(action.getActionType()) {
     case search::ActionType::CARD: {
@@ -1155,15 +1366,16 @@ Json Session::search(const Json &request) {
             };
     const auto firstPhase=segment>1?phase(bc):Json();
     const int beforeTurn=bc.turn;
-    executeImported(imported,action);
+    if(landing)imported=std::move(*landing);
+    else executeImported(imported,action);
     ++cache.offset;
     require(!bc.undefinedBehaviorEvoked,"engine_undefined_behavior");
     bool normal=bc.inputState==InputState::PLAYER_NORMAL && bc.outcome==Outcome::UNDECIDED;
     cache.expected=normal && !imported.roster.changed?stateKey(bc):Json();cache.identities=identity(bc,currentIds);
-    if(layered) {
+    {
         // A suffix may be useful after moves in the same player turn. Never
         // commit the remainder across an opponent turn, selector or spawn.
-        const bool retain=layeredReuse && action.getActionType()!=search::ActionType::END_TURN && beforeTurn==bc.turn &&
+        const bool retain=pathReuse && action.getActionType()!=search::ActionType::END_TURN && beforeTurn==bc.turn &&
             imported.selectionScreen.empty() && !cache.expected.is_null() && !cache.identities.is_null() &&
             cache.offset<cache.path.size();
         cache.pathContext=retain?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
@@ -1189,14 +1401,15 @@ Json Session::search(const Json &request) {
         {"commands",Json::array({{{"command",cmd.dump()},{"expected_before",imported.before},{"expected_context",context}}})},
         {"should_replan",true},{"battle_complete",false},{"stop_reason","single_action_replan"},
         {"metrics",{{"backend","cpp"},{"import_ms",ms(start,importedAt)},{"search_ms",ms(importedAt,end)},
-        {"simulations",mode=="mcts"?expansions:0},{"expanded_nodes",expansions},{"duplicates",duplicates},
+        {"expanded_nodes",expansions},{"duplicates",duplicates},
         {"cache_hit",hit},{"cached_actions_remaining",cache.path.size()-cache.offset},
-        {"search_mode",mode},{"search_profile",profile},{"search_stop_reason",stop}}},
+        {"search_mode","turn"},{"search_profile",profile},{"search_stop_reason",stop}}},
         {"predicted_outcome",int(bc.outcome)}};
     response["metrics"].update(Json{{"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
-        {"segment_length",segment},{"dedup_mode",dedup},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
-    if(policy=="layered-v1")response["metrics"].update(Json{
-        {"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
+        {"segment_length",segment},{"dedup_mode","default"},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
+    if(memoryLimitReached)response["metrics"].update(Json{{"lane_memory_soft_limit_bytes",laneMemoryLimit},
+        {"memory_limit_hit",effort.memoryLimitHit}});
+    response["metrics"].update(Json{
         {"max_completed_turns",effort.maxCompletedTurns},{"selected_completed_turns",effort.selectedCompletedTurns},
         {"planner_us",effort.searchMicros}});
     // Supported selectors have an explicit observable screen; terminal cleanup
@@ -1251,15 +1464,44 @@ Json Session::search(const Json &request) {
             Json offers=Json::array();for(auto c:bc.cardSelectInfo.discovery_Cards())offers.push_back(getCardStringId(c));
             response["expected_discovery"]={{"offers",offers},{"copies",bc.cardSelectInfo.data0}};
         }
+        if(bc.inputState==InputState::CARD_SELECT && select.cardSelectTask==CardSelectTask::MEDITATE) {
+            const auto &source=bc.curCardQueueItem.card;
+            const auto found=currentIds.find(source.uniqueId);
+            if(source.id==CardId::MEDITATE && found!=currentIds.end())
+                response["expected_meditate"]={{"uuid",found->second},{"count",select.pickCount}};
+        }
+        if(omniscienceChoice && bc.inputState==InputState::CARD_SELECT && select.cardSelectTask==CardSelectTask::DISCARD
+                && bc.curCardQueueItem.card.id==CardId::SURVIVOR && select.pickCount==1) {
+            const auto source=currentIds.find(bc.curCardQueueItem.card.uniqueId);
+            if(source!=currentIds.end()) {
+                Json options=Json::array();
+                for(const auto &card:select.options) {
+                    const auto found=currentIds.find(card.uniqueId);
+                    options.push_back({{"id",getCardStringId(card.id)},{"upgrades",card.getUpgradeCount()},
+                        {"uuid",found==currentIds.end()?Json():found->second}});
+                }
+                response["expected_menu_picker"]={{"kind","hand"},{"purpose","discard"},{"count",1},
+                    {"source_uuid",source->second},{"options",options}};
+            }
+        }
         response["expected_native_key"]=normal?stateKey(bc,&imported.monsterMap):Json();
         response["expected_exact_rng"]=exactRngView(bc);
         response["expected_selection"]=gamblerSelection(bc,currentIds,imported.monsterMap,imported.headbuttDefeatedTarget);
         response["expected_selection_native_key"]=gamblerGuardKey(imported);
         response["expected_card_uuids"]=gamblerCardUuids(bc,currentIds);
+        auto stasis=stasisUuids(imported);
+        if(!stasis.empty())response["expected_stasis_uuids"]=std::move(stasis);
         if(bc.outcome!=Outcome::UNDECIDED) {
             response["terminal_prediction"]=bc.outcome==Outcome::PLAYER_VICTORY?"victory":"defeat";
-            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.masterDeckKnown)
-                response["expected_master_deck"]=cards(bc.masterDeck);
+            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.player.hasStatus<PS::SELF_REPAIR>())
+                response["expected_self_repair"]=bc.player.getStatus<PS::SELF_REPAIR>();
+            if(bc.outcome==Outcome::PLAYER_VICTORY && bc.masterDeckKnown) {
+                auto deck=cards(bc.masterDeck);
+                for(std::size_t i=0;i<bc.masterDeck.size();++i)
+                    if(bc.masterDeck[i].id==CardId::RITUAL_DAGGER)
+                        deck[i]["misc"]=bc.masterDeck[i].specialData;
+                response["expected_master_deck"]=std::move(deck);
+            }
             response["expected_after"]=projection(imported);
             response["expected_screen"]=bc.outcome==Outcome::PLAYER_VICTORY?"COMBAT_REWARD":"GAME_OVER";
         }
@@ -1308,6 +1550,10 @@ Json Session::search(const Json &request) {
                             {"search_policy",policy},{"segment_length",segment},{"requested_expansions",cap},{"requested_timeout_ms",budget}}}};
             if(headless)item.update(Json{{"rng_restore_mode","exact_state"},{"expected_exact_rng",exactRngView(b)},
                                        {"unmodelled_rng",response.at("unmodelled_rng")},{"expected_selection",nullptr}});
+            if(headless) {
+                auto stasis=stasisUuids(sim);
+                if(!stasis.empty())item["expected_stasis_uuids"]=std::move(stasis);
+            }
             suffix.push_back(std::move(item));
         }
         if(!suffix.empty())response["continuations"]=std::move(suffix);

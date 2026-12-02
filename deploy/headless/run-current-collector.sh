@@ -10,6 +10,7 @@ PY=/home/ubuntu/miniforge3/envs/spire/bin/python
 export PYTHONPATH="$W/repo" PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 unset DISPLAY WAYLAND_DISPLAY JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+search_policy="$("$PY" -c 'import sys; from pathlib import Path; from sts_ai_framework.headless.combat_search_config import read_combat_search; print(read_combat_search(Path(sys.argv[1]))["search_policy"])' "$W/combat-search.json")"
 if [[ "${1:-}" == --preflight ]]; then
     cat "$W/combat-search.json"
     exit 0
@@ -19,4 +20,5 @@ for gate in ALLOW_RUN_SMOKE ALLOW_COLLECTION; do
 done
 cd "$W/saves"
 exec "$PY" -m sts_ai_framework.headless.agent --root "$W" --launcher "$W/tools/start-session.sh" \
-  --native "$W/native-bin/battle-engine-worker" --checkpoint "$W/value-format12.pth" --ascension 5 "$@"
+  --native "$W/native-bin/battle-engine-worker" --checkpoint "$W/value-format12.pth" --ascension 5 \
+  --combat-search "$search_policy" "$@"

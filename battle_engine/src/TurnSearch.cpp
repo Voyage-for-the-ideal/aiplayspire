@@ -6,9 +6,13 @@
 #include "combat/ExecutionBudget.h"
 #include "combat/CharacterSelection.h"
 #include <algorithm>
+#include <cassert>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <queue>
+#include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 using namespace sts;
@@ -16,6 +20,16 @@ using SA=sts::search::Action;
 using AT=sts::search::ActionType;
 namespace bridge {
 namespace {
+using PathId=std::uint32_t;
+struct PathLink {PathId parent;SA action;};
+using StateBytes=std::vector<std::uint8_t>;
+struct StateBytesHash {
+    std::size_t operator()(const StateBytes &key) const noexcept {
+        return std::hash<std::string_view>{}({reinterpret_cast<const char *>(key.data()),key.size()});
+    }
+};
+using SeenStates=std::unordered_set<StateBytes,StateBytesHash>;
+
 template<class F> void available(const BattleContext &b,F f) {
     for(int i=0;i<b.cards.cardsInHand;++i) f(b.cards.hand[i]);
     for(const auto &c:b.cards.drawPile) f(c);
@@ -50,9 +64,6 @@ int incoming(const BattleContext &b, int *threat=nullptr) {
     }
     if(threat) *threat=loss*40+other;
     return loss;
-}
-Json cardKey(const CardInstance &c) {
-    return Json::array({int(c.id),c.specialData,c.cost,c.costForTurn,c.upgraded,c.freeToPlayOnce,c.retain,c.forcedExhaust});
 }
 int resource(const BattleContext &b,bool terminal,const BattleContext &root) {
     int score=b.player.maxHp*30+b.player.gold*2;
@@ -175,11 +186,90 @@ int priority(const BattleContext &b,const SA &a) {
     // Mechanism priority dominates the stable legacy fallback order.
     return p*1000-sts::search::Expert::getPlayOrdering(c.id);
 }
-Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
-    if(b.inputState!=InputState::PLAYER_NORMAL || b.actionQueue.size || b.cardQueue.size)return nullptr;
+namespace {
+// Both writers consume the same fields in the same order. The packed writer is
+// search-only: fingerprint/replay callers still use the structured JSON key.
+struct JsonKey {
+    Json out=Json::array();
+    template<class T> void value(T v) {out.push_back(v);}
+    template<class... T> void row(T... values) {out.push_back(Json::array({values...}));}
+    template<class F> void list(std::size_t, F write) {
+        JsonKey inner;
+        write(inner);
+        out.push_back(std::move(inner.out));
+    }
+};
+struct PackedKey {
+    StateBytes &out;
+    std::size_t count=0;
+    template<int Bytes> void big(std::uint64_t v) {
+        for(int i=Bytes-1;i>=0;--i)out.push_back(static_cast<std::uint8_t>(v>>(8*i)));
+    }
+    template<int Bytes> void tagged(std::uint8_t tag,std::uint64_t v) {
+        out.push_back(tag);
+        big<Bytes>(v);
+    }
+    void arrayPrefix(std::size_t n) {
+        if(n<16)out.push_back(static_cast<std::uint8_t>(0x90+n));
+        else if(n<=0xffff)tagged<2>(0xdc,n);
+        else tagged<4>(0xdd,n);
+    }
+    template<class T, std::enable_if_t<std::is_integral_v<T>,int> =0>
+    void value(T v) {
+        ++count;
+        if constexpr(std::is_same_v<T,bool>) {
+            out.push_back(v?0xc3:0xc2);
+            return;
+        }
+        if constexpr(std::is_signed_v<T>) {
+            if(v<0) {
+                const auto n=static_cast<std::int64_t>(v);
+                if(n>=-32)big<1>(n);
+                else if(n>=-128)tagged<1>(0xd0,n);
+                else if(n>=-32768)tagged<2>(0xd1,n);
+                else if(n>=-2147483648LL)tagged<4>(0xd2,n);
+                else tagged<8>(0xd3,n);
+                return;
+            }
+        }
+        const auto n=static_cast<std::uint64_t>(v);
+        if(n<128)big<1>(n);
+        else if(n<=0xff)tagged<1>(0xcc,n);
+        else if(n<=0xffff)tagged<2>(0xcd,n);
+        else if(n<=0xffffffffULL)tagged<4>(0xce,n);
+        else tagged<8>(0xcf,n);
+    }
+    void value(std::string_view v) {
+        ++count;
+        const auto n=v.size();
+        if(n<32)out.push_back(static_cast<std::uint8_t>(0xa0+n));
+        else if(n<=0xff)tagged<1>(0xd9,n);
+        else if(n<=0xffff)tagged<2>(0xda,n);
+        else tagged<4>(0xdb,n);
+        out.insert(out.end(),v.begin(),v.end());
+    }
+    template<class F> void list(std::size_t n,F write) {
+        ++count;
+        arrayPrefix(n);
+        PackedKey inner{out};
+        write(inner);
+        assert(inner.count==n);
+    }
+    template<class... T> void row(T... values) {
+        list(sizeof...(T),[&](auto &inner){(inner.value(values),...);});
+    }
+};
+
+bool stableKey(const BattleContext &b) {
+    return b.inputState==InputState::PLAYER_NORMAL && !b.actionQueue.size && !b.cardQueue.size;
+}
+template<class Writer> void cardKey(Writer &out,const CardInstance &c) {
+    out.row(int(c.id),c.specialData,c.cost,c.costForTurn,c.upgraded,c.freeToPlayOnce,c.retain,c.forcedExhaust);
+}
+template<class Writer>
+void writeStateKey(Writer &out,const BattleContext &b,const std::array<int,5> *sourceOrder) {
     const auto &p=b.player;
     const bool logical=b.headlessRngKnown && sourceOrder;
-    Json out=Json::array();
     auto misc=b.miscBits;
     if (!p.hasStatus<PS::STORM>() || !p.hasStatus<PS::HEX>()) misc.reset(BattleContext::STORM_BEFORE_HEX);
     if (!p.hasStatus<PS::MAGNETISM>() || !p.hasStatus<PS::HELLO_WORLD>()) misc.reset(BattleContext::MAGNETISM_BEFORE_HELLO);
@@ -189,135 +279,125 @@ Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
     if (!p.hasStatus<PS::WRAITH_FORM>() || !p.hasStatus<PS::WELL_LAID_PLANS>()) misc.reset(BattleContext::WRAITH_BEFORE_RETAIN);
     const int bombs[]{p.bomb1,p.bomb2,p.bomb3};
     for (int i=0;i<3;++i) if (!bombs[i] || !p.hasStatus<PS::WELL_LAID_PLANS>()) misc.reset(BattleContext::BOMB_AFTER_RETAIN_1+i);
-    out.push_back(Json::array({b.seed,b.floorNum,int(b.encounter),b.ascension,int(b.outcome),b.turn,
-        b.isBattleOver,b.endTurnQueued,b.turnHasEnded,b.skipMonsterTurn,6,b.potionCount,b.potionCapacity,b.powersPlayedThisCombat,b.mantraGained,int(b.lastCardType),misc.to_ullong()}));
-    out.push_back(Json::array({b.masterDeckKnown,b.cardRngKnown,b.cardRng.counter,b.cardRng.seed0,b.cardRng.seed1}));
-    out.push_back(cardKey(b.nightmareCard));
-    Json master=Json::array();for(const auto &card:b.masterDeck)master.push_back(cardKey(card));out.push_back(master);
-    out.push_back(Json::array({int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
+    out.row(b.seed,b.floorNum,int(b.encounter),b.ascension,int(b.outcome),b.turn,
+        b.isBattleOver,b.endTurnQueued,b.turnHasEnded,b.skipMonsterTurn,6,b.potionCount,b.potionCapacity,b.powersPlayedThisCombat,b.mantraGained,int(b.lastCardType),misc.to_ullong());
+    out.row(b.masterDeckKnown,b.cardRngKnown,b.cardRng.counter,b.cardRng.seed0,b.cardRng.seed1);
+    cardKey(out,b.headlessRngKnown && !p.hasStatus<PS::NIGHTMARE>() ? CardInstance{} : b.nightmareCard);
+    const auto cards=[&](const auto &pile) {
+        out.list(pile.size(),[&](auto &inner){for(const auto &c:pile)cardKey(inner,c);});
+    };
+    cards(b.masterDeck);
+    int target=p.hasStatus<PS::SURROUNDED>()?p.lastTargetedMonster:0;
+    if(logical && p.hasStatus<PS::SURROUNDED>() && target>=0 && target<5)target=sourceOrder->at(target);
+    const bool artOfWar=b.headlessRngKnown && p.hasRelic<R::ART_OF_WAR>();
+    const auto playerRow=[&](auto... values) {
+        const bool kite=p.hasRelic<R::HOVERING_KITE>();
+        out.list(sizeof...(values)+artOfWar+kite,[&](auto &inner) {
+            (inner.value(values),...);
+            if(artOfWar)inner.row(p.artOfWarGainEnergyNext,p.artOfWarFirstTurn);
+            if(kite)inner.value(p.hoveringKiteTriggered);
+        });
+    };
+    playerRow(int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
         p.block,p.artifact,p.dexterity,p.focus,p.strength,p.justAppliedBits,p.statusBits0,p.statusBits1,
         p.relicBits0,p.relicBits1,p.relicBits2,p.happyFlowerCounter,p.incenseBurnerCounter,p.inkBottleCounter,p.inserterCounter,p.nunchakuCounter,p.penNibCounter,p.sundialCounter,
         p.haveUsedNecronomiconThisTurn,p.combustHpLoss,p.devaFormEnergyPerTurn,p.echoFormCardsDoubled,p.panacheCounter,p.bomb1,p.bomb2,p.bomb3,
-        p.cardsPlayedThisTurn,p.attacksPlayedThisTurn,p.skillsPlayedThisTurn,p.orangePelletsCardTypesPlayed.to_ulong(),p.cardsDiscardedThisTurn,b.headlessRngKnown?p.omamoriCounter:0,p.timesDamagedThisCombat,p.lastDamageTaken,p.lightningChanneled,p.frostChanneled,p.hasStatus<PS::SURROUNDED>()?p.lastTargetedMonster:0}));
-    if(logical && p.hasStatus<PS::SURROUNDED>() && p.lastTargetedMonster>=0 && p.lastTargetedMonster<5)out.back().back()=sourceOrder->at(p.lastTargetedMonster);
+        p.cardsPlayedThisTurn,p.attacksPlayedThisTurn,p.skillsPlayedThisTurn,p.orangePelletsCardTypesPlayed.to_ulong(),p.cardsDiscardedThisTurn,b.headlessRngKnown?p.omamoriCounter:0,p.timesDamagedThisCombat,p.lastDamageTaken,p.lightningChanneled,p.frostChanneled,target);
     // These powers are represented solely by status bits in Player::buff().
     // The Java importer also writes their sentinel -1 amount into statusMap.
     for(const auto &[k,v]:p.statusMap) {
         if(b.headlessRngKnown && !p.hasStatusRuntime(k))continue;
         if(b.headlessRngKnown && (k==PS::BARRICADE || k==PS::CORRUPTION || k==PS::CONFUSED || k==PS::HEX || k==PS::PEN_NIB || k==PS::SURROUNDED || k==PS::ELECTRO || k==PS::NO_DRAW || k==PS::WRATH_NEXT_TURN))continue;
-        out.push_back(Json::array({int(k),v}));
+        out.row(int(k),v);
     }
-    for(int i=0;i<p.orbSlots;++i)out.push_back(Json::array({int(p.orbTypes[i]),p.orbData[i]}));
-    for(const auto &r:{b.aiRng,b.cardRandomRng,b.miscRng,b.monsterHpRng,b.potionRng,b.shuffleRng})out.push_back(Json::array({r.counter,r.seed0,r.seed1}));
-    if(b.headlessRngKnown)out.push_back(Json::array({"headless",b.headlessRng.counter,b.headlessRng.seed0,b.headlessRng.seed1}));
-    for(int i=0;i<b.potionCapacity;++i)out.push_back(int(b.potions[i]));
-    const auto rosterOffset=out.size();
-    out.push_back(Json::array({b.monsters.monsterCount,b.monsters.monstersAlive,b.monsters.extraRollMoveOnTurn.to_ulong(),b.monsters.skipTurn.to_ulong()}));
-    std::vector<std::pair<int,Json>> ordered;
-    for(int i=0;i<b.monsters.monsterCount;++i) {
+    for(int i=0;i<p.orbSlots;++i)out.row(int(p.orbTypes[i]),p.orbData[i]);
+    for(const auto *r:{&b.aiRng,&b.cardRandomRng,&b.miscRng,&b.monsterHpRng,&b.potionRng,&b.shuffleRng})out.row(r->counter,r->seed0,r->seed1);
+    if(b.headlessRngKnown)out.row(std::string_view("headless"),b.headlessRng.counter,b.headlessRng.seed0,b.headlessRng.seed1);
+    for(int i=0;i<b.potionCapacity;++i)out.value(int(b.potions[i]));
+    const auto appendMonster=[&](int i,int slot) {
         const auto &m=b.monsters.arr[i];
-        if(logical && (m.id==MonsterId::INVALID || (m.curHp<=0 && !m.halfDead) || m.isEscapingB))continue;
         const int unique0=(m.id==MonsterId::GREEN_LOUSE || m.id==MonsterId::RED_LOUSE) && !m.hasStatus<MS::CURL_UP>()?0:m.uniquePower0;
-        Json monster=Json::array({int(m.id),m.idx,m.curHp,m.maxHp,m.block,m.isEscapingB,m.halfDead,m.escapeNext,int(m.moveHistory[0]),int(m.moveHistory[1]),m.statusBits,m.artifact,m.blockReturn,m.choked,m.corpseExplosion,m.lockOn,m.mark,m.metallicize,m.platedArmor,m.poison,m.regen,m.shackled,m.strength,m.vulnerable,m.weak,unique0,m.uniquePower1,m.miscInfo});
+        int pastMove=int(m.moveHistory[1]),miscInfo=m.miscInfo;
         // These two bosses branch only on the current move; original queued
         // SetMove/ChangeState can duplicate it in history without a new turn.
-        if(b.headlessRngKnown && (m.id==MonsterId::SLIME_BOSS || m.id==MonsterId::THE_GUARDIAN))monster[9]=0;
-        if(b.headlessRngKnown && (m.moveHistory[0]==MMID::ACID_SLIME_L_SPLIT || m.moveHistory[0]==MMID::SPIKE_SLIME_L_SPLIT))monster[9]=0;
-        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST && m.moveHistory[0]!=MMID::HEXAGHOST_DIVIDER)monster[27]=0;
-        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST)monster[9]=0; // Its cycle is stored in active_orbs, not history.
+        if(b.headlessRngKnown && (m.id==MonsterId::SLIME_BOSS || m.id==MonsterId::THE_GUARDIAN))pastMove=0;
+        if(b.headlessRngKnown && (m.moveHistory[0]==MMID::ACID_SLIME_L_SPLIT || m.moveHistory[0]==MMID::SPIKE_SLIME_L_SPLIT))pastMove=0;
+        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST && m.moveHistory[0]!=MMID::HEXAGHOST_DIVIDER)miscInfo=0;
+        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST)pastMove=0; // Its cycle is stored in active_orbs, not history.
         // Java's death animation clears powers asynchronously. Dead, non-reviving
         // slots are unselectable; all on-death actions have already drained here.
         // Half-dead Darklings/Awakened One retain their complete power state.
-        if(b.headlessRngKnown && m.curHp<=0 && !m.halfDead) for(int field=10;field<=26;++field)monster[field]=0;
-        if(logical) {
-            const int external=sourceOrder->at(i);
-            if(external<0)throw Unsupported("unmapped_live_monster_in_parity_key");
-            monster[1]=external;
-            monster.push_back(b.monsters.extraRollMoveOnTurn.test(i));monster.push_back(b.monsters.skipTurn.test(i));
-            ordered.emplace_back(external,std::move(monster));
-        } else out.push_back(std::move(monster));
-    }
+        const bool dead=b.headlessRngKnown && m.curHp<=0 && !m.halfDead;
+        out.list((logical?30:28) + m.sourceMoveState*(1+(m.id==MonsterId::CORRUPT_HEART)),[&](auto &inner) {
+            auto values=[&](auto... v){(inner.value(v),...);};
+            values(int(m.id),slot,m.curHp,m.maxHp,m.block,m.isEscapingB,m.halfDead,m.escapeNext,int(m.moveHistory[0]),pastMove);
+            if(dead) {
+                for(int j=0;j<17;++j)inner.value(0);
+            } else {
+                values(m.statusBits,m.artifact,m.blockReturn,m.choked,m.corpseExplosion,m.lockOn,m.mark,m.metallicize,m.platedArmor,
+                       m.poison,m.regen,m.shackled,m.strength,m.vulnerable,m.weak,unique0,m.uniquePower1);
+            }
+            inner.value(miscInfo);
+            if(logical)values(b.monsters.extraRollMoveOnTurn.test(i),b.monsters.skipTurn.test(i));
+            if(m.sourceMoveState) {
+                inner.value(true);
+                if(m.id==MonsterId::CORRUPT_HEART)inner.value(m.heartBuffCount);
+            }
+        });
+    };
     if(logical) {
         // Compare full live actors by real source target slot. Dead summoning
         // parents live in MonsterRoster's checked public ledger, not recyclable
         // C++ combat storage. Internal search dedup still uses physical slots.
-        out[rosterOffset]=Json::array({"logical-source-targets-v1",ordered.size(),b.monsters.monstersAlive});
-        std::sort(ordered.begin(),ordered.end(),[](const auto &a,const auto &b){return a.first<b.first;});
-        for(auto &entry:ordered)out.push_back(std::move(entry.second));
-    }
-    Json hand=Json::array();for(int i=0;i<b.cards.cardsInHand;++i)hand.push_back(cardKey(b.cards.hand[i]));out.push_back(hand);
-    for(const auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile}) {Json a=Json::array();for(const auto &c:*pile)a.push_back(cardKey(c));out.push_back(a);}
-    for(const auto &c:b.cards.stasisCards)out.push_back(cardKey(c));
-    out.push_back(Json::array({b.cards.handNormalityCount,b.cards.handPainCount,b.cards.strikeCount,b.cards.handBloodCardCount,b.cards.drawPileBloodCardCount,b.cards.discardPileBloodCardCount}));
-    return out;
-}
-TurnSearchResult turnSearch(const BattleContext &root,int cap,long timeout,const std::string &profile,bool newTurnDedup) {
-    sts::search::ActionEnumerationOptions options;options.allowPotions=true;options.allowRootPotions=true;
-    std::vector<SA> rootActions;sts::search::enumerateActions(root,options,true,rootActions);
-    if(rootActions.size()==1) {
-        TurnSearchResult forced;forced.path=rootActions;forced.reason="FORCED_ROOT_ACTION";return forced;
-    }
-    struct Node {BattleContext state;std::shared_ptr<Node> parent;SA action;int depth=0;int score=0;std::uint64_t order=0;};
-    using Ptr=std::shared_ptr<Node>;
-    auto less=[](const Ptr&a,const Ptr&b){return a->score==b->score?a->order>b->order:a->score<b->score;};
-    std::priority_queue<Ptr,std::vector<Ptr>,decltype(less)> turns(less);
-    std::uint64_t order=0;auto first=std::make_shared<Node>();first->state=root;first->score=evaluate(root,root).total();turns.push(first);
-    Ptr best=nullptr,win=nullptr,death=nullptr,progress=nullptr;
-    std::unordered_set<std::string> seen;TurnSearchResult result;
-    auto rootKey=stateKey(root);if(!rootKey.is_null())seen.insert(rootKey.dump());
-    auto deadline=timeout==0?std::chrono::steady_clock::time_point::max():
-        std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout);
-    while(!turns.empty() && result.expansions<cap && std::chrono::steady_clock::now()<deadline) {
-        auto turn=turns.top();turns.pop();
-        std::vector<Ptr> stack{turn};
-        while(!stack.empty() && result.expansions<cap && std::chrono::steady_clock::now()<deadline) {
-            auto n=stack.back();stack.pop_back();
-            if(n->state.outcome==Outcome::PLAYER_LOSS || n->state.player.curHp<=0) {if(!death || n->state.turn>death->state.turn)death=n;continue;}
-            if(n->state.outcome==Outcome::PLAYER_VICTORY) {if(!win || n->score>win->score)win=n;continue;}
-            if(n->parent && (!progress || n->score>progress->score))progress=n;
-            if(n!=turn && n->state.turn>turn->state.turn) {
-                if(!best || n->score>best->score)best=n;
-                turns.push(n);continue;
-            }
-            std::vector<SA> actions;sts::search::enumerateActions(n->state,options,n==first,actions);
-            std::vector<std::pair<int,SA>> ranked;ranked.reserve(actions.size());
-            for(const auto &a:actions)ranked.emplace_back(priority(n->state,a),a);
-            std::stable_sort(ranked.begin(),ranked.end(),[](const auto &a,const auto &b){return a.first>b.first;});
-            for(std::size_t i=0;i<actions.size();++i)actions[i]=ranked[i].second;
-            auto oldSize=stack.size();
-            for(auto it=actions.begin();it!=actions.end();++it) {
-                if(result.expansions>=cap || std::chrono::steady_clock::now()>=deadline)break;
-                auto child=std::make_shared<Node>();child->state=n->state;child->parent=n;child->action=*it;
-                try {ExecutionBudget budget(deadline);child->action.execute(child->state);}
-                catch(const ExecutionTimeout &) {break;}
-                ++result.expansions;
-                if(child->state.undefinedBehaviorEvoked)throw Unsupported("engine_undefined_behavior");
-                if(!newTurnDedup || child->state.turn>n->state.turn) {
-                    const auto begin=std::chrono::steady_clock::now();
-                    auto key=stateKey(child->state);
-                    const bool duplicate=!key.is_null() && !seen.insert(key.dump()).second;
-                    ++result.dedupChecks;
-                    result.dedupNanos+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-begin).count();
-                    if(duplicate){++result.duplicates;continue;}
-                }
-                child->depth=child->state.turn>n->state.turn?0:n->depth+1;child->order=++order;
-                child->score=evaluate(root,child->state).total();stack.push_back(child);
-                if(child->state.outcome==Outcome::PLAYER_VICTORY && child->state.player.curHp>0) {if(!win || child->score>win->score)win=child;}
-                else if(child->state.outcome==Outcome::PLAYER_LOSS || child->state.player.curHp<=0) {if(!death || child->state.turn>death->state.turn)death=child;}
-                else if(!progress || child->score>progress->score)progress=child;
-            }
-            std::reverse(stack.begin()+oldSize,stack.end());
+        std::array<std::pair<int,int>,5> ordered{};
+        std::size_t n=0;
+        for(int i=0;i<b.monsters.monsterCount;++i) {
+            const auto &m=b.monsters.arr[i];
+            if(m.id==MonsterId::INVALID || (m.curHp<=0 && !m.halfDead) || m.isEscapingB)continue;
+            const int external=sourceOrder->at(i);
+            if(external<0)throw Unsupported("unmapped_live_monster_in_parity_key");
+            ordered[n++]={external,i};
         }
-        if(win && profile!="DEEP")break;
-        if(profile=="FAST" && best && result.expansions>=std::max(1,cap/3))break;
+        // Keep the old comparison on source slot only.
+        std::sort(ordered.begin(),ordered.begin()+n,[](const auto &a,const auto &b){return a.first<b.first;});
+        out.row(std::string_view("logical-source-targets-v1"),n,b.monsters.monstersAlive);
+        for(std::size_t i=0;i<n;++i)appendMonster(ordered[i].second,ordered[i].first);
+    } else {
+        out.row(b.monsters.monsterCount,b.monsters.monstersAlive,b.monsters.extraRollMoveOnTurn.to_ulong(),b.monsters.skipTurn.to_ulong());
+        for(int i=0;i<b.monsters.monsterCount;++i)appendMonster(i,b.monsters.arr[i].idx);
     }
-    bool allLose=!win && death && turns.empty() && result.expansions<cap && std::chrono::steady_clock::now()<deadline;
-    Ptr chosen=win?win:allLose?death:best?best:progress?progress:death;
-    result.victory=bool(win);result.reason=win?"VICTORY":allLose?"ALL_LOSE":result.expansions>=cap?"EXPANSION_LIMIT":std::chrono::steady_clock::now()>=deadline?"TIMEOUT":"SEARCH_EXHAUSTED";
-    for(auto n=chosen;n && n->parent;n=n->parent)result.path.push_back(n->action);
-    std::reverse(result.path.begin(),result.path.end());return result;
+    out.list(b.cards.cardsInHand,[&](auto &inner){
+        for(int i=0;i<b.cards.cardsInHand;++i)cardKey(inner,b.cards.hand[i]);
+    });
+    for(const auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})cards(*pile);
+    for(const auto &c:b.cards.stasisCards)cardKey(out,c);
+    out.row(b.cards.handNormalityCount,b.cards.handPainCount,b.cards.strikeCount,b.cards.handBloodCardCount,b.cards.drawPileBloodCardCount,b.cards.discardPileBloodCardCount);
 }
-
+}
+Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
+    if(!stableKey(b))return nullptr;
+    JsonKey writer;
+    writeStateKey(writer,b,sourceOrder);
+    return std::move(writer.out);
+}
+std::vector<std::uint8_t> packedStateKey(const BattleContext &b) {
+    if(!stableKey(b))return {};
+    StateBytes bytes;
+    bytes.reserve(512);
+    bytes.resize(3); // The top-level count depends on runtime statuses and slots.
+    PackedKey writer{bytes};
+    writeStateKey(writer,b,nullptr);
+    assert(writer.count<=0xffff);
+    if(writer.count<16) {
+        bytes[0]=static_cast<std::uint8_t>(0x90+writer.count);
+        bytes.erase(bytes.begin()+1,bytes.begin()+3);
+    } else {
+        bytes[0]=0xdc;
+        bytes[1]=static_cast<std::uint8_t>(writer.count>>8);
+        bytes[2]=static_cast<std::uint8_t>(writer.count);
+    }
+    return bytes;
+}
 int layeredPriority(const BattleContext &b,const SA &a) {
     const int base=priority(b,a);
     if(a.getActionType()!=AT::CARD)return base;
@@ -365,7 +445,8 @@ int layeredPriority(const BattleContext &b,const SA &a) {
     default:return base;
     }
 }
-TurnSearchResult layeredTurnSearch(const BattleContext &root,int cap,long timeout,bool tacticalOrdering) {
+TurnSearchResult layeredTurnSearch(const BattleContext &root,int cap,long timeout,bool tacticalOrdering,
+                                   const std::function<bool()> &memoryLimitReached) {
     using Clock=std::chrono::steady_clock;
     using namespace std::chrono;
     const auto started=Clock::now();
@@ -373,86 +454,126 @@ TurnSearchResult layeredTurnSearch(const BattleContext &root,int cap,long timeou
     constexpr std::array<int,4> horizons{1,2,4,6};
     constexpr int maxTurns=horizons.back();
     sts::search::ActionEnumerationOptions options;options.allowPotions=true;options.allowRootPotions=true;
-    struct Node {
-        BattleContext state;
-        std::shared_ptr<Node> parent;
-        SA action;
-        int first=-1,score=0;
-        bool retained=true;
+    struct Candidate {PathId path;int first,score,level,turn;};
+    struct Cursor {
+        std::unique_ptr<BattleContext> state;
+        PathId path;
+        std::vector<SA> actions;
+        std::size_t next=0;
     };
-    using Ptr=std::shared_ptr<Node>;
-    struct Cursor {Ptr node;std::vector<SA> actions;std::size_t next=0;};
-    struct Branch {Ptr start;std::vector<Cursor> stack;};
-    auto actionsFor=[&](const Ptr &node){
-        Cursor c{node,{},0};
-        sts::search::enumerateActions(node->state,options,!node->parent,c.actions);
+    struct Branch {int first,level;std::vector<Cursor> stack;};
+    struct Boundary {Candidate candidate;std::weak_ptr<Branch> branch;};
+    auto actionsFor=[&](std::unique_ptr<BattleContext> state,PathId path){
+        Cursor c{std::move(state),path,{},0};
+        const auto &b=c.state?*c.state:root;
+        sts::search::enumerateActions(b,options,path==0,c.actions);
         std::vector<std::pair<int,SA>> ranked;ranked.reserve(c.actions.size());
         for(const auto &a:c.actions)
-            ranked.emplace_back(tacticalOrdering?layeredPriority(node->state,a):priority(node->state,a),a);
+            ranked.emplace_back(tacticalOrdering?layeredPriority(b,a):priority(b,a),a);
         std::stable_sort(ranked.begin(),ranked.end(),[](const auto &a,const auto &b){return a.first>b.first;});
         for(std::size_t i=0;i<ranked.size();++i)c.actions[i]=ranked[i].second;
         return c;
     };
     TurnSearchResult result;
-    auto first=std::make_shared<Node>();first->state=root;
-    auto roots=actionsFor(first);
+    auto roots=actionsFor(nullptr,0);
     if(roots.actions.size()==1) {
         result.path=roots.actions;result.reason="FORCED_ROOT_ACTION";
         result.searchMicros=duration_cast<microseconds>(Clock::now()-started).count();
         return result;
     }
-    std::array<std::deque<Branch>,maxTurns> work;
-    std::array<std::vector<Ptr>,maxTurns+1> boundary;
+    auto memoryReached=[&]{
+        if(!result.memoryLimitHit && memoryLimitReached)result.memoryLimitHit=memoryLimitReached();
+        return result.memoryLimitHit;
+    };
+    memoryReached();
+    std::vector<PathLink> paths{{0,{}}};
+    std::array<std::deque<std::shared_ptr<Branch>>,maxTurns> work;
+    std::array<std::vector<Boundary>,maxTurns+1> boundary;
     // Include the first action in deduplication: equivalent states reached from
     // different root actions still supply evidence for comparing those actions.
-    std::vector<std::unordered_set<std::string>> seen(roots.actions.size());
-    Ptr win,death,progress;
-    auto depth=[&](const Ptr &n){return std::clamp(n->state.turn-root.turn,0,maxTurns);};
-    auto admit=[&](Ptr n,int level) {
-        auto &pool=boundary[level];
-        pool.push_back(n);
-        std::stable_sort(pool.begin(),pool.end(),[](const Ptr &a,const Ptr &b){return a->score>b->score;});
-        std::vector<int> counts(roots.actions.size());
-        auto it=std::remove_if(pool.begin(),pool.end(),[&](const Ptr &p){
-            if(++counts[p->first]<=2)return false;
-            p->retained=false;return true;
+    // Keep the full keys after pruning; a discarded branch is still visited.
+    std::vector<SeenStates> seen(roots.actions.size());
+    std::optional<Candidate> win,death,progress;
+    int winHp=0;
+    std::vector<int> counts(roots.actions.size());
+    auto enqueue=[&](const Candidate &n,std::unique_ptr<BattleContext> state) {
+        auto branch=std::make_shared<Branch>();
+        branch->first=n.first;branch->level=n.level;
+        branch->stack.push_back(actionsFor(std::move(state),n.path));
+        work[n.level].push_back(branch);
+        return branch;
+    };
+    auto prune=[](const Boundary &entry) {
+        // Leave an empty queue entry until its normal turn; free the heavy frontier now.
+        if(auto branch=entry.branch.lock())branch->stack.clear();
+    };
+    auto admit=[&](const Candidate &n,std::unique_ptr<BattleContext> state) {
+        auto &pool=boundary[n.level];
+        pool.push_back({n,{}});
+        std::stable_sort(pool.begin(),pool.end(),[](const Boundary &a,const Boundary &b){
+            return a.candidate.score>b.candidate.score;
+        });
+        std::fill(counts.begin(),counts.end(),0);
+        auto it=std::remove_if(pool.begin(),pool.end(),[&](const Boundary &p){
+            if(++counts[p.candidate.first]<=2)return false;
+            prune(p);return true;
         });
         pool.erase(it,pool.end());
-        while(pool.size()>8){pool.back()->retained=false;pool.pop_back();}
-        if(n->retained && level<maxTurns)work[level].push_back({n,{actionsFor(n)}});
+        while(pool.size()>8){prune(pool.back());pool.pop_back();}
+        if(n.level<maxTurns) {
+            auto entry=std::find_if(pool.begin(),pool.end(),[&](const Boundary &p){return p.candidate.path==n.path;});
+            if(entry!=pool.end())entry->branch=enqueue(n,std::move(state));
+        }
     };
     auto advance=[&](Cursor &c,int rootIndex,Clock::time_point until,Branch *branch) {
-        auto child=std::make_shared<Node>();
-        child->state=c.node->state;child->parent=c.node;child->action=c.actions[c.next];
-        child->first=rootIndex;
-        try {ExecutionBudget budget(until);child->action.execute(child->state);}
+        if((result.expansions%64)==0 && memoryReached())return false;
+        const auto parent=c.path;
+        const auto action=c.actions[c.next];
+        auto child=std::make_unique<BattleContext>(c.state?*c.state:root);
+        try {ExecutionBudget budget(until);action.execute(*child);}
         catch(const ExecutionTimeout &) {return false;}
         ++c.next;++result.expansions;
-        if(child->state.undefinedBehaviorEvoked)throw Unsupported("engine_undefined_behavior");
-        child->score=evaluate(root,child->state).total();
-        if(child->state.outcome==Outcome::PLAYER_LOSS || child->state.player.curHp<=0) {
-            if(!death || child->state.turn>death->state.turn)death=child;
-            return true;
+        if(child->undefinedBehaviorEvoked)throw Unsupported("engine_undefined_behavior");
+        // The path table owns the action history, so an exhausted cursor no
+        // longer needs to keep its battle state alive for a child to use.
+        if(branch && c.next==c.actions.size())branch->stack.pop_back();
+        const bool loss=child->outcome==Outcome::PLAYER_LOSS || child->player.curHp<=0;
+        const bool victory=!loss && child->outcome==Outcome::PLAYER_VICTORY;
+        bool stable=false;
+        if(!loss && !victory) {
+            const auto begin=Clock::now();
+            auto key=packedStateKey(*child);
+            stable=!key.empty();
+            ++result.dedupChecks;
+            auto &visited=seen[rootIndex];
+            if(stable && visited.size()+1>visited.bucket_count()*visited.max_load_factor() && memoryReached())return false;
+            const bool duplicate=stable && !visited.insert(std::move(key)).second;
+            result.dedupNanos+=duration_cast<nanoseconds>(Clock::now()-begin).count();
+            if(duplicate){++result.duplicates;return true;}
         }
-        if(child->state.outcome==Outcome::PLAYER_VICTORY) {
-            if(!win || child->state.player.curHp>win->state.player.curHp ||
-               (child->state.player.curHp==win->state.player.curHp && child->score>win->score))win=child;
-            return true;
-        }
-        auto key=stateKey(child->state);
-        if(!key.is_null() && !seen[rootIndex].insert(key.dump()).second){++result.duplicates;return true;}
-        if(!progress || child->score>progress->score)progress=child;
-        const int level=depth(child);
-        if(level>(branch?depth(branch->start):0) && !key.is_null()) {
-            result.maxCompletedTurns=std::max(result.maxCompletedTurns,level);
-            admit(child,level);
-        } else if(level<maxTurns) {
-            if(branch)branch->stack.push_back(actionsFor(child));
-            else work[0].push_back({child,{actionsFor(child)}});
+        if(paths.size()==paths.capacity() && memoryReached())return false;
+        const Candidate n{static_cast<PathId>(paths.size()),rootIndex,evaluate(root,*child).total(),
+                          std::clamp(child->turn-root.turn,0,maxTurns),child->turn};
+        paths.push_back({parent,action});
+        if(loss) {
+            if(!death || n.turn>death->turn)death=n;
+        } else if(victory) {
+            if(!win || child->player.curHp>winHp || (child->player.curHp==winHp && n.score>win->score)) {
+                win=n;winHp=child->player.curHp;
+            }
+        } else {
+            if(!progress || n.score>progress->score)progress=n;
+            if(n.level>(branch?branch->level:0) && stable) {
+                result.maxCompletedTurns=std::max(result.maxCompletedTurns,n.level);
+                admit(n,std::move(child));
+            } else if(n.level<maxTurns) {
+                if(branch)branch->stack.push_back(actionsFor(std::move(child),n.path));
+                else enqueue(n,std::move(child));
+            }
         }
         return true;
     };
-    for(int stage=0;stage<int(horizons.size());++stage) {
+    for(int stage=0;!result.memoryLimitHit && stage<int(horizons.size());++stage) {
         const auto until=started+(deadline-started)*(stage+1)/int(horizons.size());
         const int ceiling=(cap*(stage+1)+int(horizons.size())-1)/int(horizons.size());
         while(result.expansions<ceiling && Clock::now()<until) {
@@ -465,31 +586,39 @@ TurnSearchResult layeredTurnSearch(const BattleContext &root,int cap,long timeou
             if(level<0)break;
             auto &queue=work[level];
             auto branch=std::move(queue.front());queue.pop_front();
-            if(!branch.start->retained)continue;
-            while(!branch.stack.empty() && branch.stack.back().next==branch.stack.back().actions.size())
-                branch.stack.pop_back();
-            if(branch.stack.empty())continue;
-            const bool advanced=advance(branch.stack.back(),branch.start->first,until,&branch);
-            if(advanced)queue.push_back(std::move(branch));
-            else {queue.push_front(std::move(branch));break;}
+            while(!branch->stack.empty() && branch->stack.back().next==branch->stack.back().actions.size())
+                branch->stack.pop_back();
+            if(branch->stack.empty())continue;
+            const bool advanced=advance(branch->stack.back(),branch->first,until,branch.get());
+            if(advanced) {
+                if(!branch->stack.empty())queue.push_back(std::move(branch));
+            } else {
+                if(!result.memoryLimitHit)queue.push_front(std::move(branch));
+                break;
+            }
         }
     }
-    Ptr best;
+    std::optional<Candidate> best;
     for(int level=maxTurns;level>0;--level) {
         const auto &pool=boundary[level];
         if(pool.empty())continue;
-        if(!best)best=pool.front();
-        if(std::any_of(pool.begin(),pool.end(),[&](const Ptr &n){return n->first!=pool.front()->first;})) {
-            best=pool.front();break;
+        if(!best)best=pool.front().candidate;
+        if(std::any_of(pool.begin(),pool.end(),[&](const Boundary &n){return n.candidate.first!=pool.front().candidate.first;})) {
+            best=pool.front().candidate;break;
         }
     }
-    Ptr chosen=win?win:best?best:progress?progress:death;
+    const auto chosen=win?win:best?best:progress?progress:death;
     result.victory=bool(win);
-    result.reason=win?"VICTORY":result.expansions>=cap?"EXPANSION_LIMIT":
+    result.reason=win?"VICTORY":result.memoryLimitHit?"MEMORY_LIMIT":result.expansions>=cap?"EXPANSION_LIMIT":
         Clock::now()>=deadline?"TIMEOUT":result.maxCompletedTurns==maxTurns?"TURN_HORIZON":"SEARCH_EXHAUSTED";
-    if(chosen)result.selectedCompletedTurns=depth(chosen);
+    if(chosen) {
+        result.selectedCompletedTurns=chosen->level;
+        for(auto id=chosen->path;id!=0;id=paths[id].parent)result.path.push_back(paths[id].action);
+    } else if(result.memoryLimitHit) {
+        auto action=std::find_if(roots.actions.begin(),roots.actions.end(),[&](const SA &a){return a.isValidAction(root);});
+        if(action!=roots.actions.end())result.path.push_back(*action);
+    }
     result.maxCompletedTurns=std::max(result.maxCompletedTurns,result.selectedCompletedTurns);
-    for(auto n=chosen;n && n->parent;n=n->parent)result.path.push_back(n->action);
     std::reverse(result.path.begin(),result.path.end());
     result.searchMicros=duration_cast<microseconds>(Clock::now()-started).count();
     return result;

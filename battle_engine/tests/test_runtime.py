@@ -92,10 +92,19 @@ class RuntimeTests(unittest.TestCase):
                 self.request()
         self.assertIsNone(self.worker.process)
 
-    def test_one_shot_and_mcts_are_available(self):
-        result = execute_worker(EXE, self.state, 30, 20, metadata=dict(search_mode="mcts"))
+    def test_one_shot_and_persistent_dispatch_only_layered(self):
+        result = execute_worker(EXE, self.state, 30, 20)
         self.assertTrue(result["supported"], result)
-        self.assertEqual(result["metrics"]["search_mode"], "mcts")
+        self.assertEqual(result["metrics"]["search_policy"], "layered-v1")
+        for request, reason in (
+            ({"search_policy":"legacy"}, "unknown_search_policy"),
+            ({"search_mode":"mcts"}, "unknown_search_mode"),
+            ({"dedup_mode":"new_turn"}, "unknown_dedup_mode"),
+            ({"timeout_ms":0}, "positive_search_timeout_required"),
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(self.request(**request)["reason"], reason)
+        self.assertEqual(self.request()["metrics"]["search_policy"], "layered-v1")
 
     def test_small_budget_still_has_completed_action(self):
         result = execute_worker(EXE, self.state, 1, 10)
@@ -170,12 +179,7 @@ class RuntimeTests(unittest.TestCase):
         p["hand"][0]["uuid"] = "replacement"
         self.assertNotEqual(context(self.state), second["commands"][0]["expected_context"])
 
-    def test_boundary_dedup_is_opt_in(self):
-        reference = self.request()
-        candidate = self.request(dedup_mode="new_turn")
-        self.assertEqual(reference["metrics"]["dedup_mode"], "default")
-        self.assertEqual(candidate["metrics"]["dedup_mode"], "new_turn")
-        self.assertGreater(reference["metrics"]["dedup_checks"], candidate["metrics"]["dedup_checks"])
+    def test_invalid_segment_length_is_rejected(self):
         self.assertFalse(self.request(segment_length=3)["supported"])
 
     def test_search_targets_live_monster_with_inactive_slots(self):

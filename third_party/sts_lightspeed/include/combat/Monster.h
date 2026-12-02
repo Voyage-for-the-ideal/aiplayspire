@@ -84,6 +84,9 @@ namespace sts {
         // time eater has used haste
         // awakened one isPhase2
         int miscInfo = 0;
+        // Exact source state is present on audited imports (and headless births).
+        bool sourceMoveState = false;
+        int heartBuffCount = 0;
 
         Monster() = default;
         Monster(const Monster& rhs) = default;

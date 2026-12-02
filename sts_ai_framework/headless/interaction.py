@@ -604,7 +604,10 @@ def _selection_committed(before, after, purpose, uuids):
     if purpose == "transform": return len(right) == len(left) and not selected & set(right) and len(set(right) - set(left)) == len(selected)
     if purpose == "duplicate":
         def facts(card):return card.model_dump(exclude={'index','choice_index'})
-        def copied(card):return card.model_dump(exclude={'index','choice_index','uuid','is_bottled','description','is_playable'})
+        # A fresh stat-equivalent copy has not calculated live damage/block.
+        # Base stats and persistent misc still have to match the source.
+        def copied(card):return card.model_dump(exclude={'index','choice_index','uuid','is_bottled',
+                                                        'description','is_playable','damage','block'})
         added = [right[u] for u in set(right) - set(left)]
         def matches(source,copy):
             level=_acquired_upgrades(before,source.upgrades,source.type) if source.can_upgrade else source.upgrades
@@ -1402,17 +1405,30 @@ def _warcry_dark_embrace(before, after, uuids):
     after_live=[(public,saved) for public,saved in zip(b['monsters'],monsters)
                 if public['hp']>0]
     if len(prior_live)!=len(after_live):return False
+    dome=any(r['id']=='Runic Dome' for r in old['relics'])
+    played=a['combat_receipt']['played_card_uuids']
+    backup=b['combat']['snapshot'].get('cards_played_this_turn_backup',[])
+    letter=(any(r['id']=='Letter Opener' and r['counter']==0 for r in old['relics'])
+            and bool(played) and bool(backup) and backup[-1]['uuid']==played[-1]
+            and backup[-1]['card_id'] in ('Warcry','Thinking Ahead'))
     for prior,(public,saved) in zip(prior_live,after_live):
         creature=saved['creature']
-        if (any(prior[k]!=public[k] for k in ('id','hp','maxHp','block','intent'))
-                or prior['intentDamage']!=saved['move_adjusted_damage']
+        prior_powers=[(p['id'],p['amount']+int(p['id']=='Slow' and prior['id']=='GiantHead'))
+                      for p in prior['powers']]
+        block,hp=prior['block'],prior['hp']
+        if letter:
+            if any(p['id'] in ('Intangible','Invincible','Mode Shift') for p in prior['powers']):return False
+            hp-=max(0,5-block)
+            block=max(0,block-5)
+        if (any(prior[k]!=public[k] for k in ('id','maxHp'))
+                or (public['hp'],public['block'])!=(hp,block)
+                or (prior['intent'],prior['intentDamage'])!=(
+                    ('NONE',-1) if dome else (public['intent'],saved['move_adjusted_damage']))
                 or any(prior[k]!=creature[q] for k,q in
                        (('halfDead','half_dead'),('isDying','is_dying'),('isEscaping','is_escaping')))
-                or [(p['id'],p['amount']) for p in prior['powers']]
-                    !=[(p['power_id'],p['amount']) for p in creature['powers']]):
+                or prior_powers!=[(p['power_id'],p['amount']) for p in creature['powers']]):
             return False
     chosen=a['cardSelection']['selected']
-    played=a['combat_receipt']['played_card_uuids']
     exhausted=new['exhaustPile']
     if ([c['uuid'] for c in chosen]!=uuids or len(old['hand'])>=10 or not played
             or len(exhausted)!=len(old['exhaustPile'])+1 or exhausted[-1]['id'] not in ('Warcry','Thinking Ahead')
@@ -1420,8 +1436,32 @@ def _warcry_dark_embrace(before, after, uuids):
         return False
     def cards(xs):return [{k:v for k,v in c.items() if k!='index'} for c in xs]
     changes={'hand','handSize','exhaustPile','exhaustCount'}
+    gained_block=max(0,powers.get('Feel No Pain',0))
+    if new['block']!=min(999,old['block']+gained_block):return False
+    changes.add('block')
     expected=dict(_streams(a))
     drawn=dict(chosen[0])
+    hex_count=powers.get('Hex',0)
+    if hex_count:
+        # Hex is already queued when Warcry is confirmed. Its insertion sees
+        # the selected card on top, before Dark Embrace draws it back.
+        rng=Stream(expected['card_random'])
+        deck=cards(old['drawPile'])
+        occupied={c['uuid'] for k in ('hand','drawPile','discardPile','exhaustPile','masterDeck') for c in old[k]}
+        occupied.update(uuids)
+        added=[c for c in cards(new['drawPile']) if c['uuid'] not in occupied]
+        if (hex_count!=1 or len(added)!=1 or added[0]['id']!='Dazed'
+                or added[0]['type']!='STATUS' or added[0]['timesUpgraded']!=0
+                or added[0]['cost']!=-2 or added[0]['costForTurn']!=-2):
+            return False
+        deck.insert(rng.bounded(len(deck)+1),added[0])
+        if deck!=cards(new['drawPile']):return False
+        expected['card_random']=rng.state()
+        changes.add('drawPile')
+        for key in ('drawCount','drawPileCount'):
+            if key in old or key in new:
+                if new.get(key)!=len(deck):return False
+                changes.add(key)
     if powers.get('Confusion')==-1 and drawn['cost']>=0:
         rng=Stream(expected['card_random']);value=rng.bounded(4)
         expected['card_random']=rng.state()
@@ -1623,7 +1663,7 @@ def _acrobatics_reflex_shuffle(before,after,selected):
 
 
 def _discovery_with_cleanup(before, after, evidence):
-    """A played Discovery is still in use while the reward picker is open."""
+    """Check the generated copy and any pending Discovery or relic effects."""
     from .event_receipts import Stream, _streams
     a,b=json.loads(before.raw_json),json.loads(after.raw_json)
     controls=a['interaction']['card_reward']
@@ -1634,31 +1674,40 @@ def _discovery_with_cleanup(before, after, evidence):
             or any(a[k]!=b[k] for k in ('seed','floor','act','room','roomPhase','map','history','observedKeys'))):
         return False
     left,right=before.state,after.state
+    driver=a['driver_receipt'];played=a['combat_receipt']['played_card_uuids']
+    uid=driver.get('card_uuid')
+    omni=(second_picker and driver.get('method')=='chooseGridCard'
+          and left.character=='WATCHER' and not any(a['runMode'].get(k) for k in ('is_daily','is_trial','is_endless')))
+    relics=left.relics
+    if omni:
+        if any(r.id=='InkBottle' and not 0<r.counter<9 for r in relics):return False
+        relics=[r.model_copy(update={'counter':r.counter+1}) if r.id=='InkBottle' else r for r in relics]
+        if a['player']['powers']!=b['player']['powers']:return False
     if (left.room_phase!='COMBAT' or left.player!=right.player or left.deck!=right.deck
-            or left.relics!=right.relics or left.potions!=right.potions):
+            or relics!=right.relics or left.potions!=right.potions):
         return False
     def living(rows):
         return [(m.id,m.current_hp,m.max_hp,m.block) for m in rows if m.current_hp>0]
+    # Typed potions have a skip button; this is the colorless, no-skip variant.
+    potion=driver.get('method')=='usePotion' and uid is None and not second_picker and controls.get('skip') is False
+    if not potion and ((driver.get('method')!='playCard' and not omni) or not uid or not played or played[-1]!=uid):
+        return False
     expected_monsters=living(left.monsters)
-    if any(r.id=='Letter Opener' and r.counter==0 for r in left.relics):
+    if not potion and any(r.id=='Letter Opener' and r.counter==0 for r in left.relics):
         if not expected_monsters or any(m['hp']<=5 or any(p['id'] not in ('Strength','Weakened','Vulnerable','Artifact','Poison')
                 for p in m['powers']) for m in a['monsters'] if m['hp']>0):return False
         expected_monsters=[(identity,hp-max(0,5-block),max_hp,max(0,block-5))
                           for identity,hp,max_hp,block in expected_monsters]
     if expected_monsters!=living(right.monsters):return False
-    driver=a['driver_receipt'];played=a['combat_receipt']['played_card_uuids']
-    uid=driver.get('card_uuid')
-    if driver.get('method')!='playCard' or not uid or not played or played[-1]!=uid:
-        return False
     old,new=a['player'],b['player']
     pile_keys=('hand','drawPile','discardPile','exhaustPile')
     known={c['uuid'] for key in (*pile_keys,'masterDeck') for c in old[key]}
     active={c['uuid'] for key in pile_keys for c in old[key]}
     offers={c['uuid'] for c in a['cardRewardOptions']}
     gained=[(key,c) for key in pile_keys for c in new[key] if c['uuid'] not in active]
-    hex_power=next((p for p in old.get('powers',[]) if p['id']=='Hex'),None)
+    hex_power=None if potion else next((p for p in old.get('powers',[]) if p['id']=='Hex'),None)
     dazed=[(key,c) for key,c in gained if c['id']=='Dazed']
-    if len(gained)!=2+int(hex_power is not None) or uid in active:
+    if len(gained)!=2-int(potion)+int(hex_power is not None) or uid in active:
         return False
     if hex_power is not None:
         if (hex_power.get('amount')!=1 or len(dazed)!=1 or dazed[0][0]!='drawPile'
@@ -1674,47 +1723,71 @@ def _discovery_with_cleanup(before, after, evidence):
     elif dazed:
         return False
     cleanups=[(key,c) for key,c in gained if c['uuid']==uid and c['id']=='Discovery']
-    if len(cleanups)!=1:
+    if len(cleanups)!=int(not potion):
         return False
-    cleanup_key,cleanup=cleanups[0]
-    # Without Spoon/Corruption, base Discovery exhausts and Discovery+ discards.
-    if (cleanup['timesUpgraded'] not in (0,1) or
-            cleanup_key!=('discardPile' if cleanup['timesUpgraded'] else 'exhaustPile')
-            or cleanup['uuid']!=new[cleanup_key][-1]['uuid']):
-        return False
+    if cleanups:
+        cleanup_key,cleanup=cleanups[0]
+        # Without Spoon/Corruption, base Discovery exhausts and Discovery+ discards.
+        if (cleanup['timesUpgraded'] not in (0,1) or
+                cleanup_key!=('discardPile' if cleanup['timesUpgraded'] and not omni else 'exhaustPile')
+                or omni and cleanup.get('exhaust') is not True
+                or cleanup['uuid']!=new[cleanup_key][-1]['uuid']):
+            return False
     destination='hand' if len(old['hand'])<10 else 'discardPile'
     taken_rows=[(key,c) for key,c in gained if c['uuid']!=uid and c['id']!='Dazed']
     if len(taken_rows)!=1:return False
     taken_key,taken=taken_rows[0]
     offered=evidence['card']
-    perfected=any(p['id']=='MasterRealityPower' for p in old.get('powers',[]))
+    perfected=(any(p['id']=='MasterRealityPower' for p in old.get('powers',[]))
+               and any(c['id']==offered['id'] and c['canUpgrade'] for c in a['cardRewardOptions']))
     if (taken_key!=destination or taken['uuid'] in known|offers
             or taken['id']!=offered['id'] or taken['timesUpgraded']!=max(int(perfected),offered['upgrades'])
             or taken['costForTurn']!=min(0,offered['cost_for_turn'])):
         return False
     def facts(cards):return [(c['uuid'],c['id'],c['timesUpgraded'],c['cost'],c['costForTurn'],c['misc']) for c in cards]
-    if any(facts(old[key])!=facts([c for c in new[key] if c['uuid'] in active]) for key in pile_keys):
+    expected_piles={k:list(old[k]) for k in pile_keys}
+    if (not potion and not second_picker and old['drawPile'] and len(old['hand'])<=8
+            and any(r.id=='InkBottle' and r.counter==0 for r in left.relics)
+            and not any(p['id'] in ('Corruption','Confusion','No Draw') for p in old['powers'])):
+        # Ink Bottle fires after the selection. Restrict this receipt to a
+        # plain draw, not a card with its own triggerWhenDrawn callback.
+        drawn=expected_piles['drawPile'][-1]
+        if drawn['id'] not in ('Defend_R','Defend_G','Defend_B','Defend_P'):return False
+        expected_piles['hand'].append(expected_piles['drawPile'].pop())
+        if [c['uuid'] for c in new['hand'][-2:]]!=[taken['uuid'],drawn['uuid']]:return False
+    if any(facts(expected_piles[key])!=facts([c for c in new[key] if c['uuid'] in active]) for key in pile_keys):
         return False
     ra,rb=a['combat_receipt'],b['combat_receipt']
     receipt_keys={'rng','played_card_uuids'} if second_picker else {'rng'}
+    more=rb['played_card_uuids'][len(played):]
+    next_play=more==[uid]
+    if omni:
+        after_ids={c['uuid'] for k in (*pile_keys,'masterDeck') for c in new[k]}
+        next_play=len(more)==1 and bool(more[0]) and more[0] not in known|offers|after_ids|set(played)
     if ({k:v for k,v in ra.items() if k not in receipt_keys}!=
             {k:v for k,v in rb.items() if k not in receipt_keys}
-            or second_picker and rb['played_card_uuids']!=ra['played_card_uuids']+[uid]):return False
-    if second_picker:
+            or second_picker and (rb['played_card_uuids'][:len(played)]!=played or not next_play)):return False
+    if omni:
+        from .event_receipts import _WATCHER_COMBAT_SRC
+        pool=_WATCHER_COMBAT_SRC
+    elif second_picker:
         from .event_receipts import _SILENT_SRC
         if before.state.character!='THE_SILENT':return False
         pool=[]
         for tier in ('common','uncommon','rare'):pool.extend(_SILENT_SRC[tier].split('|'))
         pool.remove('Venomology')  # HEALING-tagged cards are absent from srcCardPool.
     else:
-        snap=b['combat']['snapshot'];pool=snap['_combat_card_pools']['any']
+        snap=b['combat']['snapshot'];pool=snap['_combat_card_pools']['colorless' if potion else 'any']
         if snap['_headless_rng']!=rb['rng']:return False
     if len(set(pool))<3 or not {c['id'] for c in a['cardRewardOptions']}<=set(pool):return False
     streams=_streams(a);rng=Stream(streams['card_random'])
     # At 60 virtual Hz the Java .25F action rerolls 15 more sets of
     # three unique candidates after the opening tick (including duplicates).
     final=[]
-    for _ in range(16 if second_picker else 15):
+    for tick in range(16 if second_picker else 15):
+        if omni and tick==15:
+            if not expected_monsters:return False
+            rng.bounded(len(expected_monsters))  # even a self-targeted Omniscience copy has randomTarget
         ids=[]
         for _ in range(10000):
             identity=pool[rng.bounded(len(pool))]
@@ -1735,21 +1808,163 @@ def _discovery_with_cleanup(before, after, evidence):
     return dict(streams,card_random=rng.state())==_streams(b)
 
 
+def _meditate_movement(old,targets):
+    hand=[c['uuid'] for c in old['hand']];discard=[c['uuid'] for c in old['discardPile']]
+    moved=targets[:max(0,10-len(hand))]
+    return dict(selected_uuids=targets,hand_before=hand,discard_before=discard,
+                hand_after=hand+moved,discard_after=[u for u in discard if u not in moved])
+
+
+def _meditate_victory(a,b,targets,sequence):
+    """Verify the actual move and lethal action observed while the grid drained."""
+    old,new=a['player'],b['player']
+    driver=b.get('driver_receipt',{})
+    evidence=driver.get('meditate_resolution')
+    receipt=b['combat_receipt'];previous=a['combat_receipt']
+    enemies=[m for m in a['monsters'] if m['hp']>0 and not m['isDying'] and not m['halfDead'] and not m['isEscaping']]
+    if (not isinstance(evidence,dict) or set(evidence)!={'schema','source_uuid','turn','movement','kill'}
+            or evidence['schema']!='headless-meditate-resolution-v1' or evidence['turn']!=previous['turn']
+            or not previous['played_card_uuids'] or evidence['source_uuid']!=previous['played_card_uuids'][-1]
+            or driver.get('method')!='chooseGridCard' or driver.get('sequence')!=sequence
+            or driver.get('card_uuid')!=targets[-1] or len(enemies)!=1
+            or any(a[k]!=b[k] for k in ('seed','floor','act','room','map','history','observedKeys'))
+            or a['roomPhase']!='COMBAT' or b['roomPhase']!='COMPLETE'
+            or b['phase'] not in ('PROCEED','REWARD') or receipt['room_class']!=previous['room_class']
+            or (receipt['battle_over'],receipt['player_dead'],receipt['active_monsters'])!=(True,False,0)
+            or old['masterDeck']!=new['masterDeck'] or any(old[k]!=new[k] for k in ('hp','maxHp','gold'))
+            or [(p['id'],p['empty']) for p in old['potions']]!=[(p['id'],p['empty']) for p in new['potions']]):
+        return False
+    if evidence['movement']!=_meditate_movement(old,targets):return False
+    foe=enemies[0];kill=evidence['kill']
+    if (not isinstance(kill,dict) or set(kill)!={'kind','monster_id','monster_hp','monster_block','damage','player_hp','blocked_attack'}
+            or (kill['monster_id'],kill['monster_hp'],kill['monster_block'],kill['player_hp'])!=(foe['id'],foe['hp'],foe['block'],old['hp'])
+            or type(kill['damage']) is not int or not foe['hp']+foe['block']<=kill['damage']<=32767):
+        return False
+    powers={p['id']:p['amount'] for p in old['powers']}
+    from .event_receipts import Stream, _streams
+    streams,settled=_streams(a),_streams(b)
+    if any(streams[k]!=settled[k] for k in ('ai','card_random','shuffle','monster_hp','event','merchant','map','monster','relic')):
+        return False
+    if kill['kind']=='panache':
+        return (powers.get('Panache')==5 and kill['blocked_attack'] is None
+                and streams['headless']==settled['headless'] and streams['misc']==settled['misc'])
+    if kill['kind']=='thorns':
+        hit=kill['blocked_attack']
+        if (not isinstance(hit,dict) or set(hit)!={'amount','block_before','block_after'}
+                or any(type(v) is not int for v in hit.values()) or kill['damage']!=powers.get('Thorns')
+                or not 0<hit['amount']<=foe['intentDamage'] or not 0<=hit['block_after']<hit['block_before']
+                or hit['block_before']!=old['block'] or hit['block_before']-hit['block_after']!=hit['amount']):
+            return False
+        headless=Stream(streams['headless']);headless.long()  # end-turn hand triggers
+        misc=Stream(streams['misc'])
+        if a['room']=='MonsterRoomBoss':misc.bounded(11)  # boss gold roll
+        return headless.state()==settled['headless'] and misc.state()==settled['misc']
+    return False
+
+
+def _meditate_defeat(a,b,targets,sequence):
+    """Accept a lethal attack witnessed after the final Meditate pick, not a bare GAME_OVER."""
+    from .event_receipts import Stream, _streams
+    driver=b['driver_receipt'];old,new=a['player'],b['player']
+    previous,receipt=a['combat_receipt'],b['combat_receipt']
+    evidence=driver.get('meditate_resolution');chosen=targets[-1]
+    enemies=[m for m in a['monsters'] if m['hp']>0 and not m['isDying'] and not m['halfDead'] and not m['isEscaping']]
+    if (not isinstance(evidence,dict) or set(evidence)!={'schema','source_uuid','turn','movement','lethal_hit'}
+            or evidence['schema']!='headless-meditate-resolution-v1' or not previous['played_card_uuids']
+            or evidence['source_uuid']!=previous['played_card_uuids'][-1]
+            or evidence['turn']!=receipt['turn'] or receipt['turn']!=previous['turn']
+            or evidence['movement']!=_meditate_movement(old,targets)
+            or (driver.get('method'),driver.get('sequence'),driver.get('card_uuid'))!=('chooseGridCard',sequence,chosen)
+            or len(enemies)!=1 or a['roomPhase']!=b['roomPhase'] or b['roomPhase']!='COMBAT'
+            or any(a[k]!=b[k] for k in ('seed','floor','act','room','map','history','observedKeys'))
+            or b['interaction']['flow']['terminal']!={'outcome':'defeat','heart':False}
+            or (receipt['battle_over'],receipt['player_dead'],receipt['active_monsters'])!=(False,True,1)
+            or receipt['room_class']!=previous['room_class']
+            or receipt['played_card_uuids']!=previous['played_card_uuids']
+            or not old['hp']>0 or new['hp']!=0 or new['block']!=0 or new['stance']!='Calm'
+            or any(old[k]!=new[k] for k in ('masterDeck','maxHp','gold','potions'))):return False
+    foe=enemies[0];hit=evidence['lethal_hit']
+    if (not isinstance(hit,dict) or set(hit)!={'monster_id','monster_hp','damage','player_hp','player_block'}
+            or (hit['monster_id'],hit['monster_hp'],hit['player_hp'])!=(foe['id'],foe['hp'],old['hp'])
+            or [(m['id'],m['hp']) for m in a['monsters']]!=[(m['id'],m['hp']) for m in b['monsters']]
+            or type(hit['player_block']) is not int or type(hit['damage']) is not int
+            or not 0<=hit['player_block'] or not hit['player_hp']+hit['player_block']<=hit['damage']<=foe['intentDamage']):
+        return False
+    streams=_streams(a);headless=Stream(streams['headless']);headless.long()  # end-turn hand triggers
+    return dict(streams,headless=headless.state())==_streams(b)
+
+
 def _meditate_finished(before, after, targets):
     a,b=json.loads(before.raw_json),json.loads(after.raw_json)
     old=a['player'];new=b['player']
+    if (not targets or len(targets)!=len(set(targets)) or len(targets)!=a['interaction']['selection']['count']
+            or not set(targets)<={c['uuid'] for c in old['discardPile']}):
+        return False
+    if b['phase'] in ('PROCEED','REWARD'):
+        try:return _meditate_victory(a,b,targets,after.sequence)
+        except (KeyError,TypeError,ValueError):return False
+    if b['phase']=='GAME_OVER':
+        try:return _meditate_defeat(a,b,targets,after.sequence)
+        except (KeyError,TypeError,ValueError):return False
     room_keys=('floor','act','room','roomPhase','map')
     # MeditateAction moves only the chosen instances into the hand, retaining
     # those that fit; ChangeStanceAction and PressEndTurnButtonAction then run.
     moved=targets[:max(0,10-len(old['hand']))]
     hand=[c['uuid'] for c in new['hand']]
-    return (len(targets)==len(set(targets))==a['interaction']['selection']['count']
-            and set(targets)<={c['uuid'] for c in old['discardPile']}
-            and b['phase']=='PLAYER_TURN' and all(a[k]==b[k] for k in room_keys)
-            and b['combat_receipt']['turn']==a['combat_receipt']['turn']+1 and new['stance']=='Calm'
+    relics={r['id'] for r in old['relics']}
+    old_powers={p['id']:p['amount'] for p in old['powers']}
+    new_powers={p['id']:p['amount'] for p in new['powers']}
+    stance=new['stance']=='Calm'
+    if (new['stance']=='Divinity' and 'Damaru' in relics and old_powers.get('Mantra')==9
+            and 'Mantra' not in new_powers):
+        stance=True  # Damaru adds the tenth Mantra on the new turn.
+    next_screen=b['phase']=='PLAYER_TURN'
+    if b['phase']=='CARD_SELECT' and 'Melange' in relics:
+        from .event_receipts import Stream, _streams
+        control=b['interaction']['selection'];view=b['cardSelection']
+        count=3+2*('GoldenEye' in relics)
+        shuffle=Stream(_streams(a)['shuffle']);shuffle.long()
+        prior=[c for k in ('hand','drawPile','discardPile','exhaustPile') for c in old[k]]
+        actual=[c for k in ('hand','drawPile','discardPile','exhaustPile') for c in new[k]]
+        known={c['uuid']:(c['id'],c['timesUpgraded']) for c in prior}
+        fresh=[c for c in actual if c['uuid'] not in known]
+        played=a['combat_receipt']['played_card_uuids']
+        meditate=[c for c in fresh if played and (c['id'],c['uuid'])==('Meditate',played[-1])]
+        wounds=[c for c in fresh if c['id']=='Wound' and c['type']=='STATUS'
+                and c['timesUpgraded']==0 and c['cost']==c['costForTurn']==-2]
+        # Meditate ends the turn; Taskmaster adds Wounds before the new
+        # draw can shuffle and Melange can open the next picker.
+        taskmasters=sum(m['id']=='SlaverBoss' and m['hp']>0 and m['intent']=='ATTACK_DEBUFF'
+                        for m in a.get('monsters',[]))
+        wound_count=(3 if a['ascension']>=18 else 2 if a['ascension']>=3 else 1)*taskmasters
+        top=new['drawPile'][::-1][:count]
+        next_screen=(control.get('purpose')=='scry' and control.get('count')==count
+            and (control.get('locked'),control.get('can_confirm'),control.get('can_pick_zero'),
+                 control.get('any_number'),control.get('auto_confirm'))==(False,True,True,True,True)
+            and view.get('kind')=='grid' and view.get('selected')==[] and bool(top)
+            and [c['uuid'] for c in view['options']]==[c['uuid'] for c in top]
+            and shuffle.state()==_streams(b)['shuffle']
+            and len(known)==len(prior) and len({c['uuid'] for c in actual})==len(actual)
+            and {c['uuid']:(c['id'],c['timesUpgraded']) for c in actual if c['uuid'] in known}==known
+            and len(meditate)==1 and len(fresh)==1+len(wounds)
+            and (not wounds or len(wounds)==wound_count)
+            and all(c['uuid'] not in {x['uuid'] for x in old['masterDeck']} for c in wounds))
+    deck_matches=before.state.deck==after.state.deck
+    if not deck_matches:
+        # Meditate ends the turn. Writhing Mass's Implant is the only
+        # STRONG_DEBUFF move for that enemy and appends a fresh Parasite.
+        foes=[m for m in a.get('monsters',[]) if m['hp']>0]
+        if (len(foes)==1 and (foes[0]['id'],foes[0].get('intent'))==('WrithingMass','STRONG_DEBUFF')
+                and new['masterDeck'][:-1]==old['masterDeck'] and new['masterDeck']):
+            added=new['masterDeck'][-1]
+            deck_matches=((added.get('id'),added.get('type'),added.get('cost'),added.get('timesUpgraded'),
+                       added.get('misc'),added.get('bottled'))==('Parasite','CURSE',-2,0,0,False)
+                   and added.get('uuid') and added['uuid'] not in {c['uuid'] for c in old['masterDeck']})
+    return (next_screen and all(a[k]==b[k] for k in room_keys)
+            and b['combat_receipt']['turn']==a['combat_receipt']['turn']+1 and stance
             and all(hand.count(u)==1 for u in moved)
             and not set(moved)&{c['uuid'] for k in ('drawPile','discardPile','exhaustPile') for c in new[k]}
-            and before.state.deck==after.state.deck)
+            and deck_matches)
 
 
 def _source_event_transition(event, button, declared):
@@ -2040,7 +2255,7 @@ def _wheel_effect(before, after, facts):
     if result == 2: effects = [{'type':'full_heal'}]
     elif result == 3:
         effects = [{'type':'add_card','card_id':'Decay','amount':1}]
-        if darkstone_claim:effects.append({'type':'gain_max_hp','amount':6})
+        # The shared add_card receipt already accounts for Darkstone Periapt.
     elif result == 4 and facts['purge_available']:
         effects = [{'type':'select_cards','purpose':'PURGE','count':1}]
         followup, transition = 'GRID', {'screens':['GRID']}
@@ -2240,12 +2455,20 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
     if kind == "buy":
         row = next((r for r in right.shop_inventory if r["slot_id"] == e["slot_id"]), None)
         consumed = row is None or row.get("sold_out") or row.get("id") != e["id"]  # Courier restock.
+        expected_gold=left.player.gold-e["price"]
+        expected_hp=left.player.current_hp
         if e["item_kind"] == "card":
             added = [c for c in right.deck if c.uuid not in _deck(left)]
             received = any(c.id == e["id"] and c.upgrades == _acquired_upgrades(left, e["upgrades"], e.get("card_type")) for c in added)
+            ids={r.id for r in left.relics}
+            if 'CeramicFish' in ids and 'Ectoplasm' not in ids:
+                expected_gold+=9
+                if 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids:
+                    expected_hp=min(left.player.max_hp,expected_hp+5)
         elif e["item_kind"] == "relic": received = Counter(r.id for r in right.relics)[e["id"]] > Counter(r.id for r in left.relics)[e["id"]]
         else: received = Counter(p.id for p in right.potions if not p.is_empty)[e["id"]] > Counter(p.id for p in left.potions if not p.is_empty)[e["id"]]
-        applied = consumed and received and right.player.gold == left.player.gold - e["price"] and right.screen_type in ("SHOP_SCREEN", "GRID", "CARD_REWARD", "COMBAT_REWARD")
+        applied = consumed and received and right.player.gold == expected_gold and right.screen_type in ("SHOP_SCREEN", "GRID", "CARD_REWARD", "COMBAT_REWARD")
+        if e['item_kind']=='card':applied=applied and right.player.current_hp==expected_hp
     elif kind == "purge":
         raw = json.loads(after.raw_json)
         applied = right.screen_type == "SHOP_SCREEN" and right.player.gold == left.player.gold - e["price"] and _selection_committed(left, right, "purge", [e["uuid"]]) and raw.get("interaction", {}).get("shop", {}).get("purge_available") is False
@@ -2306,7 +2529,10 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
     elif kind == "skip_card": applied = right.screen_type != "CARD_REWARD" and right.deck == left.deck and right.player.max_hp == left.player.max_hp
     elif kind == "bowl": applied = right.screen_type != "CARD_REWARD" and right.deck == left.deck and right.player.max_hp == left.player.max_hp + 2
     elif kind == "select":
-        if right.screen_type == left.screen_type:
+        if (e["auto"] and e["purpose"]=='meditate' and right.grid_purpose=='scry'
+                and len(left.grid_selected_cards)+1==left.grid_num_cards):
+            applied=_meditate_finished(before,after,[c.uuid for c in left.grid_selected_cards]+[e['uuid']])
+        elif right.screen_type == left.screen_type:
             old = {c.uuid for c in left.grid_selected_cards}; new = {c.uuid for c in right.grid_selected_cards}
             expected = old - {e["uuid"]} if e["selected"] else old | {e["uuid"]}
             applied = new == expected and new != old

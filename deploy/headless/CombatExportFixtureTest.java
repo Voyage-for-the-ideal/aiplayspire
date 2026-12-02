@@ -45,6 +45,19 @@ public final class CombatExportFixtureTest {
             throw new AssertionError("Missing Headbutt cleanup accepted");
         } catch(IllegalStateException expected) {}
         var puzzle=new com.megacrit.cardcrawl.relics.CentennialPuzzle();
+        var chip=new com.megacrit.cardcrawl.relics.EmotionChip();
+        var pulse=com.megacrit.cardcrawl.relics.AbstractRelic.class.getDeclaredField("pulse");
+        pulse.setAccessible(true);
+        for(boolean active:new boolean[]{false,true}) {
+            pulse.setBoolean(chip,active);
+            var state=(Map<?,?>)HeadlessCombatExport.relic(chip).get("_private");
+            if(!Boolean.valueOf(active).equals(state.get("EmotionChip.pulse")))
+                throw new AssertionError("Emotion Chip pulse export did not reproduce source state");
+        }
+        var kite=new com.megacrit.cardcrawl.relics.HoveringKite();
+        if(!Boolean.FALSE.equals(((Map<?,?>)HeadlessCombatExport.relic(kite).get("_private"))
+                .get("HoveringKite.triggeredThisTurn")))
+            throw new AssertionError("Hovering Kite source flag missing");
         var pellets=new com.megacrit.cardcrawl.relics.OrangePellets();
         var flags=(Map<?,?>)HeadlessCombatExport.relic(pellets).get("_private");
         for(String kind:List.of("ATTACK","SKILL","POWER"))

@@ -1,7 +1,7 @@
 """Opt-in structured policy adapter; default agent behavior stays unchanged."""
 import logging
 
-from .event_rules import fight_event_choice_index
+from .event_rules import structured_event_rule
 from .models import ActionType, GameAction
 
 LOG = logging.getLogger(__name__)
@@ -134,8 +134,9 @@ class PolicyAgent:
     def choose_action(self, state):
         self.last_comparison = None
         self.last_behavior = {"source": "baseline"}
-        if fight_event_choice_index(state) is not None:
-            self.last_behavior["reason"] = "combat_hp_threshold"
+        rule = structured_event_rule(state)
+        if rule is not None:
+            self.last_behavior["reason"] = rule[1]
             return self.baseline.choose_action(state)
         try:
             result = self._score(state)

@@ -50,6 +50,50 @@ class NativeSingleHand(unittest.TestCase):
         self.assertEqual(done['expected_card_uuids']['exhaust_pile'],[p['card_in_use']['uuid']])
         self.assertEqual(done['expected_card_uuids']['discard_pile'],[])
 
+    def test_armaments_imports_upgradable_skills_and_keeps_upgraded_attacks_hidden(self):
+        s = sample('Armaments')
+        hand = s['player_state']['hand']
+        view = s['hand_select_screen_state']
+        hidden = view['current_action_state']['state']['hidden']
+        hand[1]['card_id'] = 'Defend_R'
+        hidden.extend([
+            dict(hand[0], uuid='00000000-0000-0000-0000-000000000201', times_upgraded=1, upgraded=True),
+            dict(hand[0], uuid='00000000-0000-0000-0000-000000000202', card_id='Doubt', cost=-2, cost_for_turn=-2),
+        ])
+        fp = self.call(s)
+        self.assertTrue(fp['supported'], fp)
+        self.assertEqual(fp['selection']['remaining'], [card['uuid'] for card in hand])
+        self.assertEqual(fp['selection']['hidden'], [card['uuid'] for card in hidden])
+
+        click = self.call(s, {'type': 'HAND_SELECT', 'card_index': 1})
+        self.assertTrue(click['supported'], click)
+        chosen = hand.pop(1)
+        view['selected_cards'].append(chosen)
+        selected = self.call(s)
+        self.assertTrue(selected['supported'], selected)
+        self.assertEqual(click['expected_selection_native_key'], selected['selection_native_key'])
+        done = self.call(s, {'type': 'HAND_SELECT_CONFIRM'})
+        self.assertTrue(done['supported'], done)
+        self.assertEqual(done['expected_exact_rng'], selected['exact_rng'])
+        self.assertEqual(done['expected_card_uuids']['hand'],
+                         [hand[0]['uuid'], chosen['uuid'], *[card['uuid'] for card in hidden]])
+        upgraded = done['expected_after']['hand'][1]
+        self.assertEqual((upgraded['id'], upgraded['upgrades']),
+                         ('Defend_R', 1))
+
+    def test_armaments_rejects_ineligible_options_and_eligible_hidden_cards(self):
+        for mutation, reason in (('upgraded_visible', 'single_hand_option'),
+                                 ('unupgraded_hidden', 'single_hand_hidden')):
+            with self.subTest(mutation=mutation):
+                s = sample('Armaments')
+                hand = s['player_state']['hand']
+                if mutation == 'upgraded_visible':
+                    hand[0].update(times_upgraded=1, upgraded=True)
+                else:
+                    hidden = s['hand_select_screen_state']['current_action_state']['state']['hidden']
+                    hidden.append(dict(hand[0], uuid='00000000-0000-0000-0000-000000000201', card_id='Defend_R'))
+                self.assertEqual(self.call(s).get('reason'), reason)
+
     def test_forethought_places_chosen_cards_at_bottom_in_click_order(self):
         s=sample('Forethought');p=s['player_state'];h=s['hand_select_screen_state']
         c=p['card_in_use'];c.update(times_upgraded=1,cost=0,cost_for_turn=0)

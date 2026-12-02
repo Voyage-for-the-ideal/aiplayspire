@@ -10,10 +10,12 @@ from pathlib import Path
 import time
 import uuid
 
-from battle_engine.profiles import TURN_POLICIES, deployment_budget
+from battle_engine.profiles import TURN_POLICIES, TURN_POLICY, deployment_budget
 from battle_engine.worker import Worker
+from selectcard.src.value_rules import ValueRule
 from .collection import EpisodeWriter, validate_episode
 from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection
+from .combat_search_config import configured_search_options, read_combat_search, verify_configured_limit
 from .interaction import IroncladInteractionBridge, verify_effect
 from .layout import module_path, runtime_files
 from .policy import HeadlessValuePolicy
@@ -22,8 +24,6 @@ from ..models import GameAction
 
 ROLES = ("IRONCLAD", "THE_SILENT", "DEFECT", "WATCHER")
 _STOP_REQUESTED = False
-
-
 def request_stop(signum, frame):
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
@@ -71,9 +71,10 @@ def resource_sample(engine, cpp):
         except (OSError, ValueError): pass
     try:
         group=next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
-        for name,file in (('cgroup_memory_peak_bytes','memory.peak'),('cgroup_swap_peak_bytes','memory.swap.peak')):
-            sample[name]=int((Path('/sys/fs/cgroup')/group.lstrip('/')/file).read_text())
         root=Path('/sys/fs/cgroup')/group.lstrip('/')
+        for name,file in (('cgroup_memory_peak_bytes','memory.peak'),('cgroup_swap_peak_bytes','memory.swap.peak')):
+            try: sample[name]=int((root/file).read_text())
+            except (OSError,ValueError): pass
         sample['cgroup_memory_events']={k:int(v) for k,v in (line.split() for line in (root/'memory.events').read_text().splitlines())}
         cpu={k:int(v) for k,v in (line.split() for line in (root/'cpu.stat').read_text().splitlines())}
         sample['cgroup_cpu_seconds']=cpu['usage_usec']/1e6
@@ -93,16 +94,6 @@ def check_decision_progress(policy, run, raw, seen):
         raise ValueError('Repeated identical decision without gameplay progress')
 
 
-def read_combat_search(path):
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    if set(cfg)!={"search_profile","search_policy","max_expansions","timeout_ms"}:
-        raise ValueError("Unexpected combat-search.json settings")
-    if cfg["search_policy"] not in TURN_POLICIES or cfg["search_profile"] not in ("FAST","BALANCED","DEEP"):
-        raise ValueError("Invalid combat search policy/profile")
-    for key,lo,hi in (("max_expansions",1,1000000),("timeout_ms",0 if cfg["search_policy"]=="legacy" else 1,90000)):
-        if type(cfg[key]) is not int or not lo<=cfg[key]<=hi: raise ValueError("Invalid combat "+key)
-    return cfg
-
 def reusable_segment_step(snapshot, fingerprint, step):
     from battle_engine.state import context, projection
     if not snapshot or snapshot.get("is_screen_up") or not fingerprint.get("supported"): return False
@@ -117,21 +108,32 @@ def reusable_segment_step(snapshot, fingerprint, step):
 
 
 class HeadlessCollector:
-    combat_search = "legacy"
+    combat_search = TURN_POLICY
     frozen_budgets = None
     search_profile = "FAST"
     runtime_search = None
     tactical_ordering = True
     segment_length = 1
-    dedup_mode = "default"
+    value_rule = ValueRule.LEGACY
+    output_root = None
 
     def __init__(self, root, launcher, native, checkpoint, *, max_actions=3000, ascension=10,
-                 combat_search="legacy", segment_length=1, dedup_mode="default", tactical_ordering=True):
+                 combat_search=TURN_POLICY, segment_length=1, tactical_ordering=True,
+                 value_rule=ValueRule.LEGACY, output_root=None):
         self.root = Path(root).resolve(); self.launcher = launcher; self.native = native
         check_permits(self.root)
-        if Path(__file__).resolve()!=module_path(self.root/'repo','agent').resolve():
+        self.output_root = None
+        self.value_rule = ValueRule(value_rule)
+        if output_root is not None:
+            self.output_root = Path(output_root).resolve(strict=True)
+            reports = self.root / 'reports'
+            if self.output_root == reports or not self.output_root.is_relative_to(reports):
+                raise ValueError('Experiment output must be a dedicated directory below runtime reports')
+        loaded = Path(__file__).resolve()
+        production = module_path(self.root/'repo', 'agent').resolve()
+        if loaded != production:
             raise ValueError('Collector must load its own isolated runtime')
-        self.policy = HeadlessValuePolicy(checkpoint)
+        self.policy = HeadlessValuePolicy(checkpoint, value_rule=self.value_rule)
         self.model_sha = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
         # Every attempt keeps the adapter/build identity that actually produced it.
         files = runtime_files(self.root, native)
@@ -147,22 +149,20 @@ class HeadlessCollector:
         self.combat_search = combat_search
         self.tactical_ordering = tactical_ordering
         if segment_length not in (1, 2, 4): raise ValueError("Invalid segment length")
-        if dedup_mode not in ("default","new_turn") or (dedup_mode=="new_turn" and combat_search!="legacy"):
-            raise ValueError("New-turn dedup is a legacy policy experiment")
-        self.segment_length, self.dedup_mode = segment_length, dedup_mode
+        self.segment_length = segment_length
         search_path = self.root / "combat-search.json"
         if search_path.exists():
             self.runtime_search = read_combat_search(search_path)
-            if combat_search != self.runtime_search["search_policy"]:
-                raise ValueError("CLI policy differs from frozen combat-search.json")
             self.search_profile = self.runtime_search["search_profile"]
+            if "lane_memory_soft_limit_bytes" in self.runtime_search and segment_length != 1:
+                raise ValueError("A configured memory guard requires single-action search")
             self.runtime_hashes[search_path.name] = hashlib.sha256(search_path.read_bytes()).hexdigest()
 
     def budget_for(self, room):
         if self.frozen_budgets is None:
             if self.runtime_search is not None:
                 return self.runtime_search["max_expansions"], self.runtime_search["timeout_ms"]
-            return deployment_budget(room, self.combat_search)
+            return deployment_budget(room)
         # Vanilla event encounters and special monster rooms use the ordinary tier.
         category = {"MonsterRoomElite":"ELITE","MonsterRoomBoss":"BOSS","ELITE":"ELITE","BOSS":"BOSS"}.get(room,"MONSTER")
         row = self.frozen_budgets[category]
@@ -170,13 +170,13 @@ class HeadlessCollector:
 
     @property
     def combat_policy(self):
-        return "native-"+self.search_profile.lower() if self.combat_search == "legacy" else self.combat_search
+        return self.combat_search
 
     def episode(self, role, seed, *, attempt_id=None):
         check_permits(self.root)  # Check before launching a Java process or requesting new_run.
         attempt_id = attempt_id or uuid.uuid4().hex
         if uuid.UUID(attempt_id).hex != attempt_id: raise ValueError('Expected a canonical attempt UUID')
-        reports = self.root / 'reports'; reports.mkdir(exist_ok=True)
+        reports = (self.output_root or self.root) / 'reports'; reports.mkdir(exist_ok=True)
         attempt_path = reports / f'attempt-{attempt_id}.json'
         if attempt_path.exists(): raise ValueError('Attempt UUID already exists')
         attempt = {'schema': 'headless-attempt-v1', 'attempt_id': attempt_id, 'role': role,
@@ -193,7 +193,7 @@ class HeadlessCollector:
             context.update(stage='new_run', boot=boot)
             current = require(engine.execute({"operation": "new_run", "expected_state_token": boot["state_token"],
                 "seed": seed, "character": role, "ascension": self.ascension}, 15000))
-            writer = EpisodeWriter(self.root, role=role, seed=seed, policy={"combat": self.combat_policy, "combat_search_settings": self.runtime_search, "segment_length":self.segment_length, "dedup_mode":self.dedup_mode, "tactical_ordering":self.tactical_ordering, "noncombat": "format12-value+existing-router", "model_sha256": self.model_sha, "ascension": self.ascension, "runtime_sha256": self.runtime_hashes, "profile_manifest_sha256": self.profile_sha, "attempt_id": attempt_id})
+            writer = EpisodeWriter(self.root, role=role, seed=seed, output_root=self.output_root, policy={"combat": self.combat_policy, "combat_search_settings": self.runtime_search, "segment_length":self.segment_length, "dedup_mode":"default", "tactical_ordering":self.tactical_ordering, "noncombat": "format12-value+existing-router", "value_rule": self.value_rule.value, "model_sha256": self.model_sha, "ascension": self.ascension, "runtime_sha256": self.runtime_hashes, "profile_manifest_sha256": self.profile_sha, "attempt_id": attempt_id})
             run = writer.episode_id; writer.observation(current)
             combat = HeadlessCombatBridge(); menus = IroncladInteractionBridge(characters=ROLES); seen = {}; opened_boss_chests=set()
             suffix = []
@@ -215,15 +215,15 @@ class HeadlessCollector:
                                "search_profile": self.search_profile, "max_expansions": cap, "timeout_ms": timeout}
                     context["request"] = request
                     if not self.tactical_ordering: request["tactical_ordering"] = False
-                    if self.combat_search != "legacy":
-                        request["search_policy"] = self.combat_search
+                    request["search_policy"] = self.combat_search
                     if self.segment_length != 1: request["segment_length"] = self.segment_length
-                    if self.dedup_mode != "default": request["dedup_mode"] = self.dedup_mode
+                    search_options = configured_search_options(self.runtime_search)
+                    request.update(search_options)
                     if suffix and reusable_segment_step(before.snapshot, fingerprint, suffix[0]):
                         native = suffix.pop(0)
                     else:
-                        native = require(cpp.execute(request, timeout, check_cancel=lambda: check_permits(self.root))
-                                         if timeout==0 else cpp.execute(request, timeout))
+                        native = require(cpp.execute(request, timeout))
+                        verify_configured_limit(native, search_options)
                         suffix = list(native.pop("continuations", []))
                     context["prediction"] = native
                     plan = combat.prepare(before, native)
@@ -307,9 +307,9 @@ def main(argv=None):
     p.add_argument("--checkpoint", required=True); p.add_argument("--seed", type=int, default=5050001); p.add_argument("--max-actions", type=int, default=3000)
     p.add_argument("--runtime-id",help="Frozen matching hardware/lane, game and noncombat configuration ID for throughput comparisons")
     p.add_argument("--segment-length", choices=(1,2,4), type=int, default=1)
-    p.add_argument("--dedup-mode", choices=("default","new_turn"), default="default")
     p.add_argument("--tactical-ordering", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--combat-search", choices=TURN_POLICIES, default="legacy")
+    p.add_argument("--combat-search", choices=TURN_POLICIES, default=TURN_POLICY)
+    p.add_argument("--value-rule", choices=[rule.value for rule in ValueRule], default=ValueRule.LEGACY.value)
     p.add_argument("--ascension", type=int, default=10)
     p.add_argument("--rounds", type=int, default=1, help="Number of seed blocks across the selected roles")
     p.add_argument("--budgets-file", type=Path, help="Frozen MONSTER, ELITE, BOSS budgets shared by both arms")
@@ -317,7 +317,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     signal.signal(signal.SIGTERM, request_stop); signal.signal(signal.SIGINT, request_stop)
     agent = HeadlessCollector(a.root, a.launcher, a.native, a.checkpoint, max_actions=a.max_actions,
-                              ascension=a.ascension, combat_search=a.combat_search, segment_length=a.segment_length, dedup_mode=a.dedup_mode, tactical_ordering=a.tactical_ordering)
+                              ascension=a.ascension, combat_search=a.combat_search, segment_length=a.segment_length, tactical_ordering=a.tactical_ordering,
+                              value_rule=a.value_rule)
     if a.rounds < 1: p.error("--rounds must be positive")
     if a.budgets_file:
         if agent.runtime_search is not None: p.error("--budgets-file would override combat-search.json")
@@ -325,8 +326,7 @@ def main(argv=None):
         for room in ("MONSTER","ELITE","BOSS"):
             for key,upper in (("max_expansions",1000000),("timeout_ms",90000)):
                 value=table[room][key]
-                lower=0 if key=="timeout_ms" and a.combat_search=="legacy" else 1
-                if type(value) is not int or not lower<=value<=upper: p.error("Invalid frozen budget")
+                if type(value) is not int or not 1<=value<=upper: p.error("Invalid frozen budget")
         agent.frozen_budgets=table
     else:
         table={k:dict(zip(("max_expansions","timeout_ms"),agent.budget_for(k))) for k in ("MONSTER","ELITE","BOSS")}
@@ -338,7 +338,8 @@ def main(argv=None):
         print(json.dumps({k: result[k] for k in ("role", "status", "transitions", "last_floor")}), flush=True)
         summary = json.dumps({"batch_id": batch_id, "started_unix": started, "ended_unix": time.time(),
                               "runtime_id":a.runtime_id,"model_sha256":agent.model_sha,"budget_id":budget_id,"expected_attempts":len(a.roles)*a.rounds,"native_build":agent.runtime_hashes[Path(a.native).resolve().relative_to(agent.root).as_posix()],
-                              "combat_policy":a.combat_search,"segment_length":a.segment_length,"dedup_mode":a.dedup_mode,"tactical_ordering":a.tactical_ordering,"results": results}, indent=2)
+                              "combat_policy":a.combat_search,"segment_length":a.segment_length,"dedup_mode":"default","tactical_ordering":a.tactical_ordering,
+                              "value_rule":agent.value_rule.value,"results": results}, indent=2)
         (a.root / f"reports/collection-batch-{batch_id}.json").write_text(summary, encoding="utf-8")
         (a.root / "reports/collection-summary.json").write_text(summary, encoding="utf-8")
     return 130 if _STOP_REQUESTED else 0 if len(results) == len(a.roles)*a.rounds and all(r["status"] == "complete" for r in results) else 1

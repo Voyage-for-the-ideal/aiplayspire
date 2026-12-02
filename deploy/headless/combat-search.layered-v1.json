@@ -1,0 +1,8 @@
+{
+  "search_policy": "layered-v1",
+  "search_profile": "DEEP",
+  "max_expansions": 1000000,
+  "timeout_ms": 5000,
+  "reuse_path": false,
+  "lane_memory_soft_limit_bytes": 939524096
+}

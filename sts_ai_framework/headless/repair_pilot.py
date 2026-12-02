@@ -1,7 +1,7 @@
 """Replay a signed original episode prefix on an isolated engine, then exercise the stop."""
 import argparse
 from dataclasses import asdict
-import gzip
+from contextlib import closing
 import json
 from pathlib import Path
 import uuid
@@ -9,7 +9,7 @@ import uuid
 from battle_engine.worker import Worker
 from .agent import HeadlessCollector, ROLES, check_decision_progress, check_permits, require, save_json, verify_driver
 from .batch import lane_lock
-from .collection import EpisodeWriter, validate_episode
+from .collection import iter_episode_records, EpisodeWriter, validate_episode
 from .combat import HeadlessCombatBridge, is_native_combat_selection, verify_combat_effect
 from .interaction import IroncladInteractionBridge, verify_effect
 from .live_confirmation import SeededMatcher
@@ -112,9 +112,8 @@ def pilot(collector,batch,case,diag,*, latest=False):
               combat_search_settings=collector.runtime_search,
               model_sha256=collector.model_sha,profile_manifest_sha256=collector.profile_sha,runtime_sha256=collector.runtime_hashes))
         writer.observation(cur)
-        with gzip.open(episode,'rt',encoding='utf-8') as source:
-            for line in source:
-                row=json.loads(line)['record']
+        with closing(iter_episode_records(episode)) as source:
+            for row in source:
                 if row['type']=='observation':
                     if row['sequence']!=cur['sequence']:raise ValueError('Original prefix sequence changed')
                     match_state(row['state'],cur['state'])

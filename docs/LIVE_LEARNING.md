@@ -81,3 +81,68 @@ conda run --no-capture-output -n spire python -m unittest test_multiscale test_m
 ```
 
 新增回归覆盖 ACK／重试／超时、局身份切换、无种子的死亡结算、删失与 Heart 规范化、跨 GRID intent、隐藏字段、伪造查询、冲突副本、截断日志、独占输出、CPU 训练／重载、冻结参数／先验、输入张量一致性以及 test 极值不影响地图拟合。训练／在线一致性测试同时锁定 pandas NumPy 幕编号的处理。
+
+## 四职业 A15 价值头试点
+
+此试点把原有冒烟与正式选模分开。父模型是本地 `.env` 的 format-12 checkpoint，SHA-256
+`6215bf90230007beb0646bdcd4161943a66f2743569cb54a57dcae1b32ba6bd3`。
+所有对局用 `legacy` 评分、`legacy / DEEP` 搜索、15,000 展开、无搜索墙钟截止，A15，
+保留旧生产入口和 checkpoint。
+
+### 采集和放行
+
+部署 `a15_collect.py`、`a15_data.py` 到已通过 A/B 验证的 Linux 运行目录后，以 Ubuntu 用户的
+systemd supervisor 服务 `aiplayspire-a15-data.service` 运行以下模块命令。环境沿用
+Headless 的 `PYTHONPATH=<runtime>/repo`、`PYTHONDONTWRITEBYTECODE=1` 和三个 BLAS/OpenMP 单线程设置
+（`OMP_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS`）；工作目录是该运行目录的 `saves`：
+
+```bash
+/home/ubuntu/miniforge3/envs/spire/bin/python -u -m sts_ai_framework.headless.a15_collect \
+  --root "$W" --batch a15v4pilot01
+```
+
+每路四职业各 100 次尝试，共 1,200 次。先跑计划内 60 次；至少 42 次独立回放后有有效选牌样本，
+且三路 × 四职业每格都覆盖，才启动后续 1,140 次。这个门槛看可用数据，不看胜率。
+中断后同一批次加 `--resume`，按原种子表补未开始的尝试，保留已开始但未密封的原始文件和删失记录。
+头两类账本分别写在 `reports/a15-value-head/<批次>/lane*/` 与 `audits/`，最终数据为 `dataset/`。
+该实验版先独立回放，再只收普通／精英战后实际拿牌、跳过和歌唱碗；记录的公开后状态须与线上假想状态一致。
+删失样本的 `terminal_floor` 是已知进展下界，不是终局；`terminal_known=false` 屏蔽真实终局和碎心监督。
+
+### 本地微调
+
+只复制服务器导出的 `dataset/`（Parquet、清单、覆盖报告），保留其文件名和指纹。
+在仓库根、`spire` 环境运行，用新路径保存历史数据和训练结果：
+
+```powershell
+$repo = (Get-Location).Path
+$line = Get-Content "$repo/sts_ai_framework/.env" | Where-Object { $_ -match '^STS_VALUE_CHECKPOINT=' }
+$parent = ($line -split '=', 2)[1]
+python -m selectcard.src.a15_finetune human --archive "$repo/selectcard/STS Data" --out "$repo/debug/a15-human"
+python -m selectcard.src.a15_finetune train --ai "$repo/debug/a15-ai" --human "$repo/debug/a15-human" --parent "$parent" --out "$repo/debug/a15-trials"
+```
+
+默认使用 CPU。已验证 CUDA 可用的 PyTorch 环境可给 `train` 加 `--device cuda`，仍用 FP32 和 batch 64。
+CUDA 路径先用实际父模型检查一个完整 batch 的前向和反向（不更新参数），再开始训练；
+显存不足时记录峰值后退出，不回退到 CPU。导出的 checkpoint 仍可在 CPU 上加载。
+
+以 `coverage.json` 统计独立种子：每职业训练侧至少 20 个 `reach34` 正例和 15 个二幕 Boss 败局，
+验证侧各至少 5 个二幕正、负例且各有 17–32 层选牌状态。若覆盖不足，保留数据和报告；
+训练入口要求四职业全部达标。混入 25% 独立历史人类样本，父模型词表、归一化、进阶权重和损失配置不变，
+仅更新价值头三轮。离线 `reach34` 以种子再以职业等权汇总。只有原定离线门槛全部通过时，
+`offline-report.json` 才有 `selected`，其 SHA-256 绑定唯一可入实战评估的候选。
+
+### 轨迹历史编码
+
+新采集在头记录声明 `combat-history-prefix-v1`。连续观察中，累计出牌历史和对应的 UUID 列表只保存追加部分；
+遇到历史重写时保存完整字段，每 64 个观察序号强制保存完整检查点。哈希链仍按磁盘记录校验，
+`iter_episode_records` 还原原始逻辑帧；旧轨迹没有编码声明，继续按完整帧读取。独立回放仍核对动作与结果，
+512 MiB 上限、已校验前缀及删失口径不变。
+
+### 实战评估
+
+采集结束后才把 `a15_eval.py` 部署到同一 Linux 运行目录，以免改变正在使用的采集指纹。
+在新 `reports/` 子目录中并排放入 `offline-report.json` 和报告选中的 `epoch-*.pth`，
+通过 `python -m sts_ai_framework.headless.a15_eval --root "$W" --collection "$W/reports/a15-value-head/a15v4pilot01" --inputs "$INPUTS"` 启动。
+两臂只换 checkpoint，四职业各 40 个独立种子，报告位于 `reports/a15-evaluation/<批次>/comparison.json`。
+过关后中止保留 Boss 胜利，其他未知不填作败局。候选需同时过覆盖、Boss 优势、终局楼层非劣和中止率门槛；
+报告只给晋级建议，不自动发布。

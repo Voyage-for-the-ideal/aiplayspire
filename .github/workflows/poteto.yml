@@ -36,6 +36,10 @@ jobs:
       - run: python3 tools/test_commit_scope.py
       - run: bash battle_engine/build.sh 2
       - run: python3 deploy/headless/release_worker.py verify battle_engine/bin/battle-engine-worker
+      - name: Check exact search keys and memory guard
+        run: |
+          cmake --build battle_engine/build/linux --target turn-search-key-test turn-search-memory-test --parallel 2
+          ctest --test-dir battle_engine/build/linux --output-on-failure
       - name: Replay through the real Release worker
         shell: bash
         run: |
