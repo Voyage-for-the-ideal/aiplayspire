@@ -13,8 +13,8 @@ import java.util.Map;
 
 /** Run real, deterministic early combat transitions in a disposable profile. */
 public final class MechanismAuditReplay {
-    private static void enter(HeadlessFlowKernel kernel, String encounter, AbstractPlayer.PlayerClass role) {
-        kernel.newRun(20261202L, role, 19);
+    private static void enter(HeadlessFlowKernel kernel, String encounter, AbstractPlayer.PlayerClass role, int ascension) {
+        kernel.newRun(20261202L, role, ascension);
         if (kernel.phase() == GameKernel.Phase.NEOW) kernel.chooseDialogOption(0);
         if (kernel.phase() != GameKernel.Phase.MAP) throw new AssertionError(kernel.phase());
         var node = AbstractDungeon.map.get(0).stream().filter(n -> n.hasEdges()).findFirst().orElseThrow();
@@ -35,9 +35,10 @@ public final class MechanismAuditReplay {
         GameKernel.boot(args[0], save.toString());
         var kernel = new HeadlessFlowKernel();
         String encounter = args[3];
+        int ascension = args.length > 5 ? Integer.parseInt(args[5]) : 19;
         boolean kite = encounter.equals("Hovering Kite"), chip = encounter.equals("Emotion Chip");
         enter(kernel, kite || chip ? "Cultist" : encounter, kite ? AbstractPlayer.PlayerClass.THE_SILENT
-                : chip ? AbstractPlayer.PlayerClass.DEFECT : AbstractPlayer.PlayerClass.IRONCLAD);
+                : chip ? AbstractPlayer.PlayerClass.DEFECT : AbstractPlayer.PlayerClass.IRONCLAD, ascension);
         if (encounter.equals("Time Eater")) {
             var boss = AbstractDungeon.getMonsters().monsters.get(0);
             boss.currentHealth = boss.maxHealth / 2 - 1;

@@ -39,15 +39,17 @@ done
 # Real Java transitions, isolated from the collector and player saves.
 mkdir -p "$W/reports/replay"
 traces=()
-while IFS='|' read -r name encounter turns; do
+while IFS='|' read -r name encounter turns ascension; do
+ [[ -n "$ascension" ]] || ascension=19
  traces+=("$W/reports/replay/$name.json")
  save=$(mktemp -d "$W/saves/mechanism-replay-XXXXXXXX")
  (cd "$save"; "$JAVA_HOME/bin/java" -Xms32m -Xmx512m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -Djava.awt.headless=true \
-  -cp "$W/classes:$CP" MechanismAuditReplay "$P/upstream/data" "$save" "$W/reports/replay/$name.json" "$encounter" "$turns") > "$W/reports/replay/$name.log" 2>&1
+  -cp "$W/classes:$CP" MechanismAuditReplay "$P/upstream/data" "$save" "$W/reports/replay/$name.json" "$encounter" "$turns" "$ascension") > "$W/reports/replay/$name.log" 2>&1
 done <<'MECHANISMS'
 kite|Hovering Kite|1
 chip|Emotion Chip|1
 collector|Collector|5
+collector-a5|Collector|7|5
 time-eater|Time Eater|3
 bronze|Automaton|4
 duo|Donu and Deca|3

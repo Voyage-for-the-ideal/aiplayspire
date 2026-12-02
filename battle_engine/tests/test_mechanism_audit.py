@@ -153,6 +153,15 @@ class AuditNativeTests(unittest.TestCase):
         reduced = self.supported(negated, END)['expected_after']
         self.assertEqual((reduced['hp'], reduced['block']), (p['creature']['current_health'], 0))
 
+    def test_collector_buff_uses_a9_block_threshold_not_a4_strength_threshold(self):
+        s, _ = collector(3, turns=2)
+        for asc, block in ((3, 15), (4, 15), (5, 15), (8, 15), (9, 18), (18, 18), (19, 23)):
+            with self.subTest(ascension=asc):
+                s['ascension_level'] = asc
+                result = self.supported(s, END)
+                boss = next(row for row in result['expected_after']['monsters'] if row['id'] == 'TheCollector')
+                self.assertEqual(block, boss['block'])
+
     def test_collector_curse_uses_a19_threshold_and_updates_independent_counter(self):
         s, boss = collector(4, turns=3)
         for asc, layers in ((18, 3), (19, 5)):
