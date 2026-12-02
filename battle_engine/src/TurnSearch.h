@@ -20,6 +20,8 @@ int layeredPriority(const sts::BattleContext &state, const sts::search::Action &
 // Exact, ordered semantic representation at stable normal decision points.
 // A null key means pending executor work is opaque and must never be reused.
 Json stateKey(const sts::BattleContext &state, const std::array<int,5> *sourceOrder=nullptr);
+// MessagePack bytes of the same physical state key; empty at unstable points.
+std::vector<std::uint8_t> packedStateKey(const sts::BattleContext &state);
 struct TurnSearchResult {
     std::vector<sts::search::Action> path;
     int expansions=0, duplicates=0, dedupChecks=0;

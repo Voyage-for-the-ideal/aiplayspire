@@ -6,11 +6,13 @@
 #include "combat/ExecutionBudget.h"
 #include "combat/CharacterSelection.h"
 #include <algorithm>
+#include <cassert>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 using namespace sts;
@@ -62,9 +64,6 @@ int incoming(const BattleContext &b, int *threat=nullptr) {
     }
     if(threat) *threat=loss*40+other;
     return loss;
-}
-Json cardKey(const CardInstance &c) {
-    return Json::array({int(c.id),c.specialData,c.cost,c.costForTurn,c.upgraded,c.freeToPlayOnce,c.retain,c.forcedExhaust});
 }
 int resource(const BattleContext &b,bool terminal,const BattleContext &root) {
     int score=b.player.maxHp*30+b.player.gold*2;
@@ -187,11 +186,90 @@ int priority(const BattleContext &b,const SA &a) {
     // Mechanism priority dominates the stable legacy fallback order.
     return p*1000-sts::search::Expert::getPlayOrdering(c.id);
 }
-Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
-    if(b.inputState!=InputState::PLAYER_NORMAL || b.actionQueue.size || b.cardQueue.size)return nullptr;
+namespace {
+// Both writers consume the same fields in the same order. The packed writer is
+// search-only: fingerprint/replay callers still use the structured JSON key.
+struct JsonKey {
+    Json out=Json::array();
+    template<class T> void value(T v) {out.push_back(v);}
+    template<class... T> void row(T... values) {out.push_back(Json::array({values...}));}
+    template<class F> void list(std::size_t, F write) {
+        JsonKey inner;
+        write(inner);
+        out.push_back(std::move(inner.out));
+    }
+};
+struct PackedKey {
+    StateBytes &out;
+    std::size_t count=0;
+    template<int Bytes> void big(std::uint64_t v) {
+        for(int i=Bytes-1;i>=0;--i)out.push_back(static_cast<std::uint8_t>(v>>(8*i)));
+    }
+    template<int Bytes> void tagged(std::uint8_t tag,std::uint64_t v) {
+        out.push_back(tag);
+        big<Bytes>(v);
+    }
+    void arrayPrefix(std::size_t n) {
+        if(n<16)out.push_back(static_cast<std::uint8_t>(0x90+n));
+        else if(n<=0xffff)tagged<2>(0xdc,n);
+        else tagged<4>(0xdd,n);
+    }
+    template<class T, std::enable_if_t<std::is_integral_v<T>,int> =0>
+    void value(T v) {
+        ++count;
+        if constexpr(std::is_same_v<T,bool>) {
+            out.push_back(v?0xc3:0xc2);
+            return;
+        }
+        if constexpr(std::is_signed_v<T>) {
+            if(v<0) {
+                const auto n=static_cast<std::int64_t>(v);
+                if(n>=-32)big<1>(n);
+                else if(n>=-128)tagged<1>(0xd0,n);
+                else if(n>=-32768)tagged<2>(0xd1,n);
+                else if(n>=-2147483648LL)tagged<4>(0xd2,n);
+                else tagged<8>(0xd3,n);
+                return;
+            }
+        }
+        const auto n=static_cast<std::uint64_t>(v);
+        if(n<128)big<1>(n);
+        else if(n<=0xff)tagged<1>(0xcc,n);
+        else if(n<=0xffff)tagged<2>(0xcd,n);
+        else if(n<=0xffffffffULL)tagged<4>(0xce,n);
+        else tagged<8>(0xcf,n);
+    }
+    void value(std::string_view v) {
+        ++count;
+        const auto n=v.size();
+        if(n<32)out.push_back(static_cast<std::uint8_t>(0xa0+n));
+        else if(n<=0xff)tagged<1>(0xd9,n);
+        else if(n<=0xffff)tagged<2>(0xda,n);
+        else tagged<4>(0xdb,n);
+        out.insert(out.end(),v.begin(),v.end());
+    }
+    template<class F> void list(std::size_t n,F write) {
+        ++count;
+        arrayPrefix(n);
+        PackedKey inner{out};
+        write(inner);
+        assert(inner.count==n);
+    }
+    template<class... T> void row(T... values) {
+        list(sizeof...(T),[&](auto &inner){(inner.value(values),...);});
+    }
+};
+
+bool stableKey(const BattleContext &b) {
+    return b.inputState==InputState::PLAYER_NORMAL && !b.actionQueue.size && !b.cardQueue.size;
+}
+template<class Writer> void cardKey(Writer &out,const CardInstance &c) {
+    out.row(int(c.id),c.specialData,c.cost,c.costForTurn,c.upgraded,c.freeToPlayOnce,c.retain,c.forcedExhaust);
+}
+template<class Writer>
+void writeStateKey(Writer &out,const BattleContext &b,const std::array<int,5> *sourceOrder) {
     const auto &p=b.player;
     const bool logical=b.headlessRngKnown && sourceOrder;
-    Json out=Json::array();
     auto misc=b.miscBits;
     if (!p.hasStatus<PS::STORM>() || !p.hasStatus<PS::HEX>()) misc.reset(BattleContext::STORM_BEFORE_HEX);
     if (!p.hasStatus<PS::MAGNETISM>() || !p.hasStatus<PS::HELLO_WORLD>()) misc.reset(BattleContext::MAGNETISM_BEFORE_HELLO);
@@ -201,69 +279,118 @@ Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
     if (!p.hasStatus<PS::WRAITH_FORM>() || !p.hasStatus<PS::WELL_LAID_PLANS>()) misc.reset(BattleContext::WRAITH_BEFORE_RETAIN);
     const int bombs[]{p.bomb1,p.bomb2,p.bomb3};
     for (int i=0;i<3;++i) if (!bombs[i] || !p.hasStatus<PS::WELL_LAID_PLANS>()) misc.reset(BattleContext::BOMB_AFTER_RETAIN_1+i);
-    out.push_back(Json::array({b.seed,b.floorNum,int(b.encounter),b.ascension,int(b.outcome),b.turn,
-        b.isBattleOver,b.endTurnQueued,b.turnHasEnded,b.skipMonsterTurn,6,b.potionCount,b.potionCapacity,b.powersPlayedThisCombat,b.mantraGained,int(b.lastCardType),misc.to_ullong()}));
-    out.push_back(Json::array({b.masterDeckKnown,b.cardRngKnown,b.cardRng.counter,b.cardRng.seed0,b.cardRng.seed1}));
-    out.push_back(cardKey(b.headlessRngKnown && !p.hasStatus<PS::NIGHTMARE>() ? CardInstance{} : b.nightmareCard));
-    Json master=Json::array();for(const auto &card:b.masterDeck)master.push_back(cardKey(card));out.push_back(master);
-    out.push_back(Json::array({int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
+    out.row(b.seed,b.floorNum,int(b.encounter),b.ascension,int(b.outcome),b.turn,
+        b.isBattleOver,b.endTurnQueued,b.turnHasEnded,b.skipMonsterTurn,6,b.potionCount,b.potionCapacity,b.powersPlayedThisCombat,b.mantraGained,int(b.lastCardType),misc.to_ullong());
+    out.row(b.masterDeckKnown,b.cardRngKnown,b.cardRng.counter,b.cardRng.seed0,b.cardRng.seed1);
+    cardKey(out,b.headlessRngKnown && !p.hasStatus<PS::NIGHTMARE>() ? CardInstance{} : b.nightmareCard);
+    const auto cards=[&](const auto &pile) {
+        out.list(pile.size(),[&](auto &inner){for(const auto &c:pile)cardKey(inner,c);});
+    };
+    cards(b.masterDeck);
+    int target=p.hasStatus<PS::SURROUNDED>()?p.lastTargetedMonster:0;
+    if(logical && p.hasStatus<PS::SURROUNDED>() && target>=0 && target<5)target=sourceOrder->at(target);
+    const bool artOfWar=b.headlessRngKnown && p.hasRelic<R::ART_OF_WAR>();
+    const auto playerRow=[&](auto... values) {
+        out.list(sizeof...(values)+artOfWar,[&](auto &inner) {
+            (inner.value(values),...);
+            if(artOfWar)inner.row(p.artOfWarGainEnergyNext,p.artOfWarFirstTurn);
+        });
+    };
+    playerRow(int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
         p.block,p.artifact,p.dexterity,p.focus,p.strength,p.justAppliedBits,p.statusBits0,p.statusBits1,
         p.relicBits0,p.relicBits1,p.relicBits2,p.happyFlowerCounter,p.incenseBurnerCounter,p.inkBottleCounter,p.inserterCounter,p.nunchakuCounter,p.penNibCounter,p.sundialCounter,
         p.haveUsedNecronomiconThisTurn,p.combustHpLoss,p.devaFormEnergyPerTurn,p.echoFormCardsDoubled,p.panacheCounter,p.bomb1,p.bomb2,p.bomb3,
-        p.cardsPlayedThisTurn,p.attacksPlayedThisTurn,p.skillsPlayedThisTurn,p.orangePelletsCardTypesPlayed.to_ulong(),p.cardsDiscardedThisTurn,b.headlessRngKnown?p.omamoriCounter:0,p.timesDamagedThisCombat,p.lastDamageTaken,p.lightningChanneled,p.frostChanneled,p.hasStatus<PS::SURROUNDED>()?p.lastTargetedMonster:0}));
-    if(logical && p.hasStatus<PS::SURROUNDED>() && p.lastTargetedMonster>=0 && p.lastTargetedMonster<5)out.back().back()=sourceOrder->at(p.lastTargetedMonster);
-    if(b.headlessRngKnown && p.hasRelic<R::ART_OF_WAR>())
-        out.back().push_back(Json::array({p.artOfWarGainEnergyNext,p.artOfWarFirstTurn}));
+        p.cardsPlayedThisTurn,p.attacksPlayedThisTurn,p.skillsPlayedThisTurn,p.orangePelletsCardTypesPlayed.to_ulong(),p.cardsDiscardedThisTurn,b.headlessRngKnown?p.omamoriCounter:0,p.timesDamagedThisCombat,p.lastDamageTaken,p.lightningChanneled,p.frostChanneled,target);
     // These powers are represented solely by status bits in Player::buff().
     // The Java importer also writes their sentinel -1 amount into statusMap.
     for(const auto &[k,v]:p.statusMap) {
         if(b.headlessRngKnown && !p.hasStatusRuntime(k))continue;
         if(b.headlessRngKnown && (k==PS::BARRICADE || k==PS::CORRUPTION || k==PS::CONFUSED || k==PS::HEX || k==PS::PEN_NIB || k==PS::SURROUNDED || k==PS::ELECTRO || k==PS::NO_DRAW || k==PS::WRATH_NEXT_TURN))continue;
-        out.push_back(Json::array({int(k),v}));
+        out.row(int(k),v);
     }
-    for(int i=0;i<p.orbSlots;++i)out.push_back(Json::array({int(p.orbTypes[i]),p.orbData[i]}));
-    for(const auto &r:{b.aiRng,b.cardRandomRng,b.miscRng,b.monsterHpRng,b.potionRng,b.shuffleRng})out.push_back(Json::array({r.counter,r.seed0,r.seed1}));
-    if(b.headlessRngKnown)out.push_back(Json::array({"headless",b.headlessRng.counter,b.headlessRng.seed0,b.headlessRng.seed1}));
-    for(int i=0;i<b.potionCapacity;++i)out.push_back(int(b.potions[i]));
-    const auto rosterOffset=out.size();
-    out.push_back(Json::array({b.monsters.monsterCount,b.monsters.monstersAlive,b.monsters.extraRollMoveOnTurn.to_ulong(),b.monsters.skipTurn.to_ulong()}));
-    std::vector<std::pair<int,Json>> ordered;
-    for(int i=0;i<b.monsters.monsterCount;++i) {
+    for(int i=0;i<p.orbSlots;++i)out.row(int(p.orbTypes[i]),p.orbData[i]);
+    for(const auto *r:{&b.aiRng,&b.cardRandomRng,&b.miscRng,&b.monsterHpRng,&b.potionRng,&b.shuffleRng})out.row(r->counter,r->seed0,r->seed1);
+    if(b.headlessRngKnown)out.row(std::string_view("headless"),b.headlessRng.counter,b.headlessRng.seed0,b.headlessRng.seed1);
+    for(int i=0;i<b.potionCapacity;++i)out.value(int(b.potions[i]));
+    const auto appendMonster=[&](int i,int slot) {
         const auto &m=b.monsters.arr[i];
-        if(logical && (m.id==MonsterId::INVALID || (m.curHp<=0 && !m.halfDead) || m.isEscapingB))continue;
         const int unique0=(m.id==MonsterId::GREEN_LOUSE || m.id==MonsterId::RED_LOUSE) && !m.hasStatus<MS::CURL_UP>()?0:m.uniquePower0;
-        Json monster=Json::array({int(m.id),m.idx,m.curHp,m.maxHp,m.block,m.isEscapingB,m.halfDead,m.escapeNext,int(m.moveHistory[0]),int(m.moveHistory[1]),m.statusBits,m.artifact,m.blockReturn,m.choked,m.corpseExplosion,m.lockOn,m.mark,m.metallicize,m.platedArmor,m.poison,m.regen,m.shackled,m.strength,m.vulnerable,m.weak,unique0,m.uniquePower1,m.miscInfo});
+        int pastMove=int(m.moveHistory[1]),miscInfo=m.miscInfo;
         // These two bosses branch only on the current move; original queued
         // SetMove/ChangeState can duplicate it in history without a new turn.
-        if(b.headlessRngKnown && (m.id==MonsterId::SLIME_BOSS || m.id==MonsterId::THE_GUARDIAN))monster[9]=0;
-        if(b.headlessRngKnown && (m.moveHistory[0]==MMID::ACID_SLIME_L_SPLIT || m.moveHistory[0]==MMID::SPIKE_SLIME_L_SPLIT))monster[9]=0;
-        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST && m.moveHistory[0]!=MMID::HEXAGHOST_DIVIDER)monster[27]=0;
-        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST)monster[9]=0; // Its cycle is stored in active_orbs, not history.
+        if(b.headlessRngKnown && (m.id==MonsterId::SLIME_BOSS || m.id==MonsterId::THE_GUARDIAN))pastMove=0;
+        if(b.headlessRngKnown && (m.moveHistory[0]==MMID::ACID_SLIME_L_SPLIT || m.moveHistory[0]==MMID::SPIKE_SLIME_L_SPLIT))pastMove=0;
+        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST && m.moveHistory[0]!=MMID::HEXAGHOST_DIVIDER)miscInfo=0;
+        if(b.headlessRngKnown && m.id==MonsterId::HEXAGHOST)pastMove=0; // Its cycle is stored in active_orbs, not history.
         // Java's death animation clears powers asynchronously. Dead, non-reviving
         // slots are unselectable; all on-death actions have already drained here.
         // Half-dead Darklings/Awakened One retain their complete power state.
-        if(b.headlessRngKnown && m.curHp<=0 && !m.halfDead) for(int field=10;field<=26;++field)monster[field]=0;
-        if(logical) {
-            const int external=sourceOrder->at(i);
-            if(external<0)throw Unsupported("unmapped_live_monster_in_parity_key");
-            monster[1]=external;
-            monster.push_back(b.monsters.extraRollMoveOnTurn.test(i));monster.push_back(b.monsters.skipTurn.test(i));
-            ordered.emplace_back(external,std::move(monster));
-        } else out.push_back(std::move(monster));
-    }
+        const bool dead=b.headlessRngKnown && m.curHp<=0 && !m.halfDead;
+        out.list(logical?30:28,[&](auto &inner) {
+            auto values=[&](auto... v){(inner.value(v),...);};
+            values(int(m.id),slot,m.curHp,m.maxHp,m.block,m.isEscapingB,m.halfDead,m.escapeNext,int(m.moveHistory[0]),pastMove);
+            if(dead) {
+                for(int j=0;j<17;++j)inner.value(0);
+            } else {
+                values(m.statusBits,m.artifact,m.blockReturn,m.choked,m.corpseExplosion,m.lockOn,m.mark,m.metallicize,m.platedArmor,
+                       m.poison,m.regen,m.shackled,m.strength,m.vulnerable,m.weak,unique0,m.uniquePower1);
+            }
+            inner.value(miscInfo);
+            if(logical)values(b.monsters.extraRollMoveOnTurn.test(i),b.monsters.skipTurn.test(i));
+        });
+    };
     if(logical) {
         // Compare full live actors by real source target slot. Dead summoning
         // parents live in MonsterRoster's checked public ledger, not recyclable
         // C++ combat storage. Internal search dedup still uses physical slots.
-        out[rosterOffset]=Json::array({"logical-source-targets-v1",ordered.size(),b.monsters.monstersAlive});
-        std::sort(ordered.begin(),ordered.end(),[](const auto &a,const auto &b){return a.first<b.first;});
-        for(auto &entry:ordered)out.push_back(std::move(entry.second));
+        std::array<std::pair<int,int>,5> ordered{};
+        std::size_t n=0;
+        for(int i=0;i<b.monsters.monsterCount;++i) {
+            const auto &m=b.monsters.arr[i];
+            if(m.id==MonsterId::INVALID || (m.curHp<=0 && !m.halfDead) || m.isEscapingB)continue;
+            const int external=sourceOrder->at(i);
+            if(external<0)throw Unsupported("unmapped_live_monster_in_parity_key");
+            ordered[n++]={external,i};
+        }
+        // Keep the old comparison on source slot only.
+        std::sort(ordered.begin(),ordered.begin()+n,[](const auto &a,const auto &b){return a.first<b.first;});
+        out.row(std::string_view("logical-source-targets-v1"),n,b.monsters.monstersAlive);
+        for(std::size_t i=0;i<n;++i)appendMonster(ordered[i].second,ordered[i].first);
+    } else {
+        out.row(b.monsters.monsterCount,b.monsters.monstersAlive,b.monsters.extraRollMoveOnTurn.to_ulong(),b.monsters.skipTurn.to_ulong());
+        for(int i=0;i<b.monsters.monsterCount;++i)appendMonster(i,b.monsters.arr[i].idx);
     }
-    Json hand=Json::array();for(int i=0;i<b.cards.cardsInHand;++i)hand.push_back(cardKey(b.cards.hand[i]));out.push_back(hand);
-    for(const auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile}) {Json a=Json::array();for(const auto &c:*pile)a.push_back(cardKey(c));out.push_back(a);}
-    for(const auto &c:b.cards.stasisCards)out.push_back(cardKey(c));
-    out.push_back(Json::array({b.cards.handNormalityCount,b.cards.handPainCount,b.cards.strikeCount,b.cards.handBloodCardCount,b.cards.drawPileBloodCardCount,b.cards.discardPileBloodCardCount}));
-    return out;
+    out.list(b.cards.cardsInHand,[&](auto &inner){
+        for(int i=0;i<b.cards.cardsInHand;++i)cardKey(inner,b.cards.hand[i]);
+    });
+    for(const auto *pile:{&b.cards.drawPile,&b.cards.discardPile,&b.cards.exhaustPile})cards(*pile);
+    for(const auto &c:b.cards.stasisCards)cardKey(out,c);
+    out.row(b.cards.handNormalityCount,b.cards.handPainCount,b.cards.strikeCount,b.cards.handBloodCardCount,b.cards.drawPileBloodCardCount,b.cards.discardPileBloodCardCount);
+}
+}
+Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
+    if(!stableKey(b))return nullptr;
+    JsonKey writer;
+    writeStateKey(writer,b,sourceOrder);
+    return std::move(writer.out);
+}
+std::vector<std::uint8_t> packedStateKey(const BattleContext &b) {
+    if(!stableKey(b))return {};
+    StateBytes bytes;
+    bytes.reserve(512);
+    bytes.resize(3); // The top-level count depends on runtime statuses and slots.
+    PackedKey writer{bytes};
+    writeStateKey(writer,b,nullptr);
+    assert(writer.count<=0xffff);
+    if(writer.count<16) {
+        bytes[0]=static_cast<std::uint8_t>(0x90+writer.count);
+        bytes.erase(bytes.begin()+1,bytes.begin()+3);
+    } else {
+        bytes[0]=0xdc;
+        bytes[1]=static_cast<std::uint8_t>(writer.count>>8);
+        bytes[2]=static_cast<std::uint8_t>(writer.count);
+    }
+    return bytes;
 }
 int layeredPriority(const BattleContext &b,const SA &a) {
     const int base=priority(b,a);
@@ -409,12 +536,12 @@ TurnSearchResult layeredTurnSearch(const BattleContext &root,int cap,long timeou
         bool stable=false;
         if(!loss && !victory) {
             const auto begin=Clock::now();
-            auto key=stateKey(*child);
-            stable=!key.is_null();
+            auto key=packedStateKey(*child);
+            stable=!key.empty();
             ++result.dedupChecks;
             auto &visited=seen[rootIndex];
             if(stable && visited.size()+1>visited.bucket_count()*visited.max_load_factor() && memoryReached())return false;
-            const bool duplicate=stable && !visited.insert(Json::to_msgpack(key)).second;
+            const bool duplicate=stable && !visited.insert(std::move(key)).second;
             result.dedupNanos+=duration_cast<nanoseconds>(Clock::now()-begin).count();
             if(duplicate){++result.duplicates;return true;}
         }

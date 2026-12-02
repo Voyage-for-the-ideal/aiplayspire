@@ -35,12 +35,16 @@ Windows JNI 和 Linux worker 只运行 `layered-v1`。FAST、BALANCED、DEEP 仍
 
 默认单动作提交；不代表每步从头遍历。状态和身份匹配时可命中已有搜索路径。可选分段仅预览本回合可验证的保守后缀，当前限基础打击、防御；每步仍核对真实状态、牌实例、目标和执行结果。出现选牌、召唤、阶段切换、终局等边界会截断；后缀不匹配则丢弃并重新搜索，已经执行的动作失配则停止并留样。
 
+树内去重直接编码完整 MessagePack 状态键，省去每次创建 JSON 树。两种编码共用字段顺序；哈希只定位桶，判重仍比较完整字节。分支范围、公开指纹、回放校验、搜索排序和预算保持不变。
+
 ## 验证命令
 
 ```sh
 python -m unittest discover -s battle_engine/tests -t .
 python -m unittest discover -s sts_ai_framework/tests -t .
 ```
+
+Linux Release 构建后，可执行 `cmake --build battle_engine/build/linux --target turn-search-key-test turn-search-memory-test` 和 `ctest --test-dir battle_engine/build/linux --output-on-failure`。另以相同节点上限对照指纹、展开数、重复节点和搜索结果；固定节点的提速不等同于整局吞吐。
 
 Maven JNI 契约和隔离的游戏实战见[实机步骤](../AUTOFIGHT.md)。Linux 整局验收单独进行：验证胜、负、异常隔离及下一局继续；检查 episode 验证器的终局证据。正常战败属于有效完整对局；中断、引擎失配或缺失终局不属于有效样本。
 
