@@ -974,6 +974,47 @@ class StructuredEventTests(unittest.TestCase):
         self.assertEqual("Gain 5 Block.",
                          agent._get_choice_card_info(state, state.choice_list[0]))
 
+    def test_post_boss_remaps_only_desktop_value_payload(self):
+        state = make_state(choice_list=["Bash"])
+        state.screen_type = "CARD_REWARD"
+        engine = FakeValueEngine()
+        engine.recommend_choice = Mock(return_value={"index": 0})
+        agent = Harness(engine)
+        for floor, post_boss, expected in [(16, True, 17), (33, True, 34),
+                                           (16, False, 16), (33, False, 33),
+                                           (50, True, 50)]:
+            with self.subTest(floor=floor, post_boss=post_boss):
+                state.floor = floor
+                state.post_boss_card_reward = post_boss
+                agent._get_model_card_decision(state)
+                self.assertEqual(expected, engine.recommend_choice.call_args.args[0]["floor"])
+                self.assertEqual(floor, state.floor)
+
+    def test_boss_relics_keep_counters_and_use_first_legal_fallback(self):
+        state = make_state(choice_list=["", "Black Star", "Astrolabe"])
+        state.screen_type = "BOSS_REWARD"
+        state.floor = 33
+        state.relics = [RelicState(id="Omamori", name="Omamori", counter=1)]
+        engine = FakeValueEngine()
+        agent = Harness(engine)
+        for result in [{"index": 2}, {"index": 0}, {"index": True}, {"index": -1}, {"index": 99},
+                       {"index": "2"}, "bad response", None, RuntimeError("bad checkpoint")]:
+            with self.subTest(result=result):
+                engine.recommend_choice = Mock(side_effect=result if isinstance(result, Exception) else None,
+                                              return_value=result)
+                action = agent._get_model_boss_reward_decision(state)
+                self.assertEqual(ActionType.CHOOSE, action.type)
+                self.assertEqual(2 if result == {"index": 2} else 1, action.choice_index)
+                payload, choices = engine.recommend_choice.call_args.args
+                self.assertEqual(34, payload["floor"])
+                self.assertEqual(1, payload["relic_states"][0]["counter"])
+                self.assertEqual([1, 2], [choice["index"] for choice in choices])
+                self.assertEqual(33, state.floor)
+        engine.recommend_choice.reset_mock()
+        state.choice_list = []
+        self.assertIsNone(agent.choose_action(state))
+        engine.recommend_choice.assert_not_called()
+
     def test_boss_value_model_cannot_choose_synthetic_skip(self):
         state = make_state(choice_list=["Black Star"])
         state.screen_type = "BOSS_REWARD"

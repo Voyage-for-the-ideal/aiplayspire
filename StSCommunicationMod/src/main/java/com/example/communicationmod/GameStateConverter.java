@@ -169,6 +169,8 @@ public class GameStateConverter {
         // `choice_list` remains a human-readable display field; clients that make
         // model decisions should use this field's stable ID and upgrade count.
         if (currentChoiceType == ChoiceScreenUtils.ChoiceType.CARD_REWARD) {
+            state.put("post_boss_card_reward", AbstractDungeon.getCurrRoom() instanceof MonsterRoomBoss
+                    && AbstractDungeon.getCurrRoom().phase == AbstractRoom.RoomPhase.COMPLETE);
             state.put("card_reward_cards",
                 convertChoiceCardsToJson(AbstractDungeon.cardRewardScreen.rewardGroup, 0));
         }

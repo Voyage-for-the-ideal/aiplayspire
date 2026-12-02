@@ -1,5 +1,6 @@
 import json
 import sys
+from typing import Optional
 
 from colorama import Fore, Style
 
@@ -10,7 +11,7 @@ from .value_payload import value_state_payload
 
 
 class ActionMixin:
-    def choose_action(self, state: GameState) -> GameAction:
+    def choose_action(self, state: GameState) -> Optional[GameAction]:
         if not hasattr(self, "skipped_card_rewards_count"):
             self.skipped_card_rewards_count = 0
 
@@ -129,11 +130,12 @@ class ActionMixin:
                     self.skipped_card_rewards_count += 1
                 return action
 
-        if state.screen_type == "BOSS_REWARD" and self.value_engine is not None and getattr(state, "choice_list", None):
-            print(Fore.MAGENTA + "正在使用本地价值网络 (Value Network) 进行Boss遗物决策..." + Style.RESET_ALL)
-            action = self._get_model_boss_reward_decision(state)
-            if action is not None:
-                return action
+        if state.screen_type == "BOSS_REWARD":
+            if not any(str(choice).strip() for choice in state.choice_list or []):
+                return None
+            if self.value_engine is not None:
+                print(Fore.MAGENTA + "正在使用本地价值网络 (Value Network) 进行Boss遗物决策..." + Style.RESET_ALL)
+                return self._get_model_boss_reward_decision(state)
         # ==================================
 
         # ====== 事件永不调用 LLM（expectimax 策略）：结构化与文本解析都失败时走安全回退 ======

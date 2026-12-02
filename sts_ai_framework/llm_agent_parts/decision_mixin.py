@@ -307,8 +307,14 @@ class DecisionMixin:
 
         return None
 
+    @staticmethod
+    def _value_floor_after_boss(floor: int) -> int:
+        return {16: 17, 33: 34}.get(floor, floor)
+
     def _get_model_card_decision(self, state: GameState) -> Optional[GameAction]:
         current_state = value_state_payload(state)
+        if state.screen_type == "CARD_REWARD" and state.post_boss_card_reward:
+            current_state["floor"] = self._value_floor_after_boss(state.floor)
         generated_grid = state.screen_type == "GRID"
 
         choices = []
@@ -1062,23 +1068,29 @@ class DecisionMixin:
                 Style.RESET_ALL)
 
     def _get_model_boss_reward_decision(self, state: GameState) -> Optional[GameAction]:
-        current_state = value_state_payload(state)
-
         choices = []
         unified_choices = self._build_unified_choices(state)
         for i, (choice_text, _) in enumerate(unified_choices):
             relic_id = str(choice_text).strip()
+            if not relic_id:
+                continue
             choices.append({
                 "action": "composite_event",
                 "effects": [{"type": "obtain_relic", "relic_id": relic_id}],
                 "index": i,
             })
 
-        best = self.value_engine.recommend_choice(current_state, choices)
-        if best:
-            idx = best.get("index")
-            if idx == -1:
-                return GameAction(type=ActionType.CANCEL)
-            return self._map_unified_choice_to_action(state, idx)
-
-        return None
+        if not choices:
+            return None
+        try:
+            current_state = value_state_payload(state)
+            current_state["floor"] = self._value_floor_after_boss(state.floor)
+            best = self.value_engine.recommend_choice(current_state, choices)
+        except Exception as exc:
+            print(Fore.YELLOW + f"Boss遗物模型决策失败，选择第一个合法遗物: {exc}" + Style.RESET_ALL)
+        else:
+            idx = best.get("index") if isinstance(best, dict) else None
+            if type(idx) is int and any(choice["index"] == idx for choice in choices):
+                return unified_choices[idx][1]
+            print(Fore.YELLOW + "Boss遗物模型返回非法选择，选择第一个合法遗物。" + Style.RESET_ALL)
+        return unified_choices[choices[0]["index"]][1]
