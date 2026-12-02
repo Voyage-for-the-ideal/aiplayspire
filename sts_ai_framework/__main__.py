@@ -3,6 +3,7 @@ import time
 import os
 import sys
 import argparse
+from typing import NamedTuple, Optional
 from dotenv import load_dotenv
 from colorama import init, Fore, Style
 
@@ -12,11 +13,12 @@ try:
     from .config import AUTO_RESTART, CHARACTER, ASCENSION, RESTART_DELAY, BATTLE_STALL_WARN_SECONDS
     from .game_client import GameClient
     from .llm_agent import LLMAgent
-    from .models import ActionType
+    from .models import ActionType, GameAction, GameState
     from .run_lifecycle import LIFECYCLE_SCREENS, get_lifecycle_action, is_lifecycle_state
     from .battle_stall import StallWatcher
     from .run_log import setup_run_log, log_event, install_stdout_tee
     from .reward_telemetry import RewardTransitionTracker
+    from .run_events import RunEvents
 except ImportError:
     # Hack to allow running python sts_ai_framework/__main__.py
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -24,11 +26,12 @@ except ImportError:
     from sts_ai_framework.config import AUTO_RESTART, CHARACTER, ASCENSION, RESTART_DELAY, BATTLE_STALL_WARN_SECONDS
     from sts_ai_framework.game_client import GameClient
     from sts_ai_framework.llm_agent import LLMAgent
-    from sts_ai_framework.models import ActionType
+    from sts_ai_framework.models import ActionType, GameAction, GameState
     from sts_ai_framework.run_lifecycle import LIFECYCLE_SCREENS, get_lifecycle_action, is_lifecycle_state
     from sts_ai_framework.battle_stall import StallWatcher
     from sts_ai_framework.run_log import setup_run_log, log_event, install_stdout_tee
     from sts_ai_framework.reward_telemetry import RewardTransitionTracker
+    from sts_ai_framework.run_events import RunEvents
 
 # Initialize colorama
 init()
@@ -94,6 +97,28 @@ def _is_action_effective(prev_state, next_state, action) -> bool:
     if next_state.floor != prev_state.floor or next_state.room_phase != prev_state.room_phase:
         return True
     return False
+
+
+class _PendingSubmission(NamedTuple):
+    before: GameState
+    action: GameAction
+    submitted_at: float
+    decision_id: Optional[int]
+
+    def status_at(self, state: GameState, now: float, timeout: float) -> Optional[str]:
+        if _is_action_effective(self.before, state, self.action):
+            return "confirmed"
+        if now - self.submitted_at >= timeout:
+            return "rejected_timeout"
+        return None
+
+
+def _record_submission(events: RunEvents, decision_id: Optional[int], *,
+                       submitted: bool, effective: Optional[bool]) -> None:
+    if not submitted:
+        events.outcome(decision_id, "submit_failed", "submit")
+    elif effective:
+        events.outcome(decision_id, "confirmed", "immediate")
 
 
 def _fetch_post_action_state(client, retries: int = 2, delay: float = 0.15):
@@ -234,6 +259,8 @@ def main():
     reward_transition_tracker = RewardTransitionTracker()
     from .routing.telemetry import RouteForecastTracker
     route_forecast_tracker = RouteForecastTracker()
+    run_events = RunEvents(RUN_LOG_DIR)
+    run_end_reason = "shutdown"
 
     try:
         while True:
@@ -241,6 +268,7 @@ def main():
             if not state:
                 retry_count += 1
                 if retry_count > max_retries:
+                    run_end_reason = "state_unavailable"
                     print(Fore.RED + "\n连接丢失或游戏结束 (连续多次获取状态失败)。" + Style.RESET_ALL)
                     break
 
@@ -249,6 +277,15 @@ def main():
                 sys.stdout.flush()
                 time.sleep(1)
                 continue
+
+            pending_status = None
+            if pending_submission is not None:
+                pending_status = pending_submission.status_at(state, time.monotonic(),
+                                                              pending_submission_timeout)
+                if pending_status is not None:
+                    run_events.outcome(pending_submission.decision_id, pending_status, "poll")
+            # Record pending outcomes before a terminal screen closes its stream.
+            run_events.observe(state)
 
             # 如果成功获取状态，重置计数器并清除之前的重试消息
             route_error = route_forecast_tracker.observe(state)
@@ -306,10 +343,9 @@ def main():
             # game necessarily consumes them.  Do not enqueue the same choice on
             # every polling iteration while the old screen is still visible.
             if pending_submission is not None:
-                pending_state, pending_action, submitted_at = pending_submission
-                if _is_action_effective(pending_state, state, pending_action):
+                if pending_status == "confirmed":
                     pending_submission = None
-                elif time.monotonic() - submitted_at < pending_submission_timeout:
+                elif pending_status is None:
                     time.sleep(args.interval)
                     continue
                 else:
@@ -350,6 +386,7 @@ def main():
                 log_event(action=action.type.value, choice=action.choice_index, level=action.level,
                           ts=time.strftime("%H:%M:%S"), screen=state.screen_type,
                           selected=state.selected_character, ascension=state.ascension_level)
+                decision_id = run_events.decision(state, action)
                 submitted, server_resp, error_msg = client.submit_action(action)
                 effective = False
                 post_state = None
@@ -360,9 +397,10 @@ def main():
                         print(Fore.GREEN + "生命周期操作已生效。" + Style.RESET_ALL)
                     else:
                         print(Fore.YELLOW + "生命周期操作已提交，暂未观察到状态变化（界面过渡中）。" + Style.RESET_ALL)
-                        pending_submission = (state, action, time.monotonic())
+                        pending_submission = _PendingSubmission(state, action, time.monotonic(), decision_id)
                 else:
                     print(Fore.RED + f"生命周期操作提交失败: {error_msg}" + Style.RESET_ALL)
+                _record_submission(run_events, decision_id, submitted=submitted, effective=effective)
                 log_event(result=action.type.value, submitted=submitted, effective=effective,
                           error=error_msg if not submitted else None, ts=time.strftime("%H:%M:%S"),
                           post_screen=post_state.screen_type if submitted and post_state else None)
@@ -404,8 +442,10 @@ def main():
                          msg += f" 选择索引: {action.choice_index}"
                     print(msg)
 
+                    decision_id = run_events.decision(state, action)
                     submitted, server_resp, error_msg = client.submit_action(action)
                     post_state = None
+                    effective = None
                     if submitted:
                         submitted_at = time.monotonic()
                         reward_transition_tracker.begin(
@@ -421,17 +461,18 @@ def main():
                         confirmed_transition = reward_transition_tracker.observe(post_state)
                         if confirmed_transition is not None:
                             log_event(**confirmed_transition, ts=time.strftime("%H:%M:%S"))
-                        if _is_action_effective(pre_action_state, post_state, action):
+                        effective = _is_action_effective(pre_action_state, post_state, action)
+                        if effective:
                             print(Fore.GREEN + "检测到动作已生效。" + Style.RESET_ALL)
                         else:
                             print(Fore.YELLOW + "动作已提交，但暂未观察到明显状态变化（可能仍在动画或队列处理中）。" + Style.RESET_ALL)
                             if action.type != ActionType.WAIT:
-                                pending_submission = (pre_action_state, action, submitted_at)
+                                pending_submission = _PendingSubmission(pre_action_state, action, submitted_at, decision_id)
                     else:
                         print(Fore.RED + f"行动提交失败: {error_msg}" + Style.RESET_ALL)
 
                     # 结果事件(提交后):提交状态、是否生效、失败原因与后置状态
-                    effective = _is_action_effective(pre_action_state, post_state, action) if submitted else None
+                    _record_submission(run_events, decision_id, submitted=submitted, effective=effective)
                     log_event(result=action.type.value, submitted=submitted, effective=effective,
                               error=error_msg if not submitted else None,
                               ts=time.strftime("%H:%M:%S"), floor=state.floor,
@@ -453,8 +494,13 @@ def main():
             time.sleep(args.interval)
 
     except KeyboardInterrupt:
+        run_end_reason = "interrupted"
         print("\n正在停止 AI...")
+    except Exception:
+        run_end_reason = "error"
+        raise
     finally:
+        run_events.finish(run_end_reason)
         if learning_recorder is not None:
             learning_recorder.close()
         if trace_recorder is not None:

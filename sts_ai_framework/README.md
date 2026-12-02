@@ -23,6 +23,7 @@ sts_ai_framework/
   agent_base.py                   # Agent 抽象基类
   llm_agent.py                    # LLMAgent 组装与初始化（DeepSeek 客户端 + 本地价值网络）
   run_log.py                      # 运行日志：终端输出双写 + EVENT 结构化事件
+  run_events.py                   # 每局独立 JSONL：状态与动作回执
   headless/                       # 无界面采集、批次调度、动作校验和离线回放
   llm_agent_parts/
     __init__.py
@@ -99,6 +100,8 @@ BATTLE_STALL_WARN_SECONDS=300  # 战斗状态无变化的停摆告警阈值（�
 ## 自动重开
 
 对局结束（死亡/胜利/解锁界面）后，框架会自动：返回主菜单 → 按配置选择角色与进阶等级 → 开始下一局 → Neow 祝福走现有 LLM 决策链路。期间 `run_log` 会记录 `run_end` / `run_start` 结构化事件（含原因、角色、难度）。若主菜单存在残留存档，会先按游戏原生逻辑放弃该存档再开新局。
+
+桌面 agent 在 RUN_LOG_DIR（默认 debug）继续写文本日志与 EVENT 行，另为每局写一份 run_*.jsonl（sts-ai-run/v1）。战斗记录来自状态轮询；动作回执区分已观察到生效、提交失败和 15 秒内未观察到生效。中断时仍待确认的动作只列在 run_end 中。
 
 - 需要 CommunicationMod 1.4.0+（旧版 mod 下主菜单不可见，框架会照旧重试后退出）。
 - 关闭自动重开：`.env` 设 `AUTO_RESTART=false` 或命令行 `--no-auto-restart`（对局结束停在结算界面等待人工处理）。
