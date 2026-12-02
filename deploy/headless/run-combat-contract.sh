@@ -18,7 +18,8 @@ mkdir -p "$W/classes" "$W/reports" "$W/saves"
  "$W/tools/HeadlessStateExport.java" "$W/tools/StateExportFixtureTest.java" \
  "$W/tools/HeadlessMatchGame.java" "$W/tools/HeadlessInteractionExport.java" "$W/tools/InteractionExportFixtureTest.java" \
  "$W/tools/HeadlessFlowExport.java" "$W/tools/HeadlessFlowKernel.java" "$W/tools/FlowExportFixtureTest.java" \
- "$W/tools/HeadlessCombatExport.java" "$W/tools/CombatExportFixtureTest.java" > "$W/reports/java-compile.log" 2>&1
+ "$W/tools/HeadlessCombatExport.java" "$W/tools/CombatExportFixtureTest.java" \
+ "$W/tools/MechanismAuditReplay.java" > "$W/reports/java-compile.log" 2>&1
 for kind in Flow Combat; do
  save=$(mktemp -d "$W/saves/${kind}-XXXXXXXX")
  lower=$(printf '%s' "$kind" | tr '[:upper:]' '[:lower:]')
@@ -35,5 +36,26 @@ for kind in interaction flow; do
  "$PY" "$W/tools/check_${kind}_fixture.py" --fixture "$W/reports/${kind}-fixtures.json" --output "$W/reports/java-to-${kind}.json"
 done
 "$PY" "$W/tools/check_combat_fixture.py" --fixture "$W/reports/combat-fixtures.json" --worker "$BATTLE_ENGINE_WORKER" --output "$W/reports/java-to-native.json"
+# Real Java transitions, isolated from the collector and player saves.
+mkdir -p "$W/reports/replay"
+traces=()
+while IFS='|' read -r name encounter turns; do
+ traces+=("$W/reports/replay/$name.json")
+ save=$(mktemp -d "$W/saves/mechanism-replay-XXXXXXXX")
+ (cd "$save"; "$JAVA_HOME/bin/java" -Xms32m -Xmx512m -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -Djava.awt.headless=true \
+  -cp "$W/classes:$CP" MechanismAuditReplay "$P/upstream/data" "$save" "$W/reports/replay/$name.json" "$encounter" "$turns") > "$W/reports/replay/$name.log" 2>&1
+done <<'MECHANISMS'
+kite|Hovering Kite|1
+chip|Emotion Chip|1
+collector|Collector|5
+time-eater|Time Eater|3
+bronze|Automaton|4
+duo|Donu and Deca|3
+shield-spear|Shield and Spear|4
+heart|The Heart|8
+MECHANISMS
+"$PY" "$W/tools/check_mechanism_replay.py" --worker "$BATTLE_ENGINE_WORKER" "${traces[@]}" \
+ > "$W/reports/mechanism-replay.log" 2>&1
+cat "$W/reports/mechanism-replay.log"
 tail -5 "$W/reports/framework-contract-tests.log"
 tail -5 "$W/reports/native-backend-tests.log"

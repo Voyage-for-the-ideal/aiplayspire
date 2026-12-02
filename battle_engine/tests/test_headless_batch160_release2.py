@@ -31,16 +31,19 @@ class ShieldGremlinReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(HeadlessContractError, "Shield Gremlin"):
             _private_match({}, s)
 
-    def test_hovering_kite_latch_resets_only_at_end_turn(self):
+    def test_hovering_kite_removes_only_native_tracked_field_from_private_guard(self):
         s = combat_raw(role='THE_SILENT')["combat"]["snapshot"]
         relic={'relic_id':'HoveringKite','counter':-1,
                '_private':{'HoveringKite.triggeredThisTurn':False}}
         s['player_state']['relics'].append(relic)
-        before={'relic:HoveringKite':{'HoveringKite.triggeredThisTurn':True}}
-        self.assertTrue(_private_match(before,s,{'type':'END'}))
-        self.assertFalse(_private_match(before,s,{'type':'CARD'}))
+        self.assertTrue(_private_match({},s))
         relic['_private']['HoveringKite.triggeredThisTurn']=True
-        self.assertFalse(_private_match(before,s,{'type':'END'}))
+        self.assertTrue(_private_match({},s))
+        relic['_private']['HoveringKite.unmapped']=True
+        self.assertFalse(_private_match({},s))
+        relic['_private']['HoveringKite.triggeredThisTurn']=1
+        with self.assertRaisesRegex(HeadlessContractError, 'triggeredThisTurn'):
+            _private_match({},s)
 
 
 @unittest.skipUnless(EXE.is_file(), "Build the native worker")

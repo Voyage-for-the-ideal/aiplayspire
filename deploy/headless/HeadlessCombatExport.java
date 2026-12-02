@@ -90,11 +90,13 @@ public final class HeadlessCombatExport {
             if (p.ID.equals("Ritual")) row.put("just_applied",read(p,"skipFirst"));
             if (p instanceof com.megacrit.cardcrawl.powers.NightmarePower)
                 row.put("card",card((AbstractCard)read(p,"card")));
+            if (p instanceof com.megacrit.cardcrawl.powers.StasisPower)
+                row.put("card",card((AbstractCard)read(p,"card")));
             powers.add(row);
         }
         return obj("id",c.id,"current_health",c.currentHealth,"max_health",c.maxHealth,"current_block",c.currentBlock,
                 "gold",c.gold,"is_dead",c.isDead,"is_dying",c.isDying,"is_escaping",c.isEscaping,"half_dead",c.halfDead,
-                "draw_x",c.drawX,"powers",powers);
+                "draw_x",c.drawX,"flip_horizontal",c.flipHorizontal,"powers",powers);
     }
     public static Map<String,Object> monster(AbstractMonster m) {
         var result=obj("creature",creature(m),"next_move",m.nextMove,"intent_name",m.intent.name(),"move_history",new ArrayList<>(m.moveHistory),
@@ -102,6 +104,21 @@ public final class HeadlessCombatExport {
                 "move_base_damage",read(m,"intentBaseDmg"),"move_adjusted_damage",read(m,"intentDmg"),
                 "move_hits",read(m,"isMultiDmg").equals(Boolean.TRUE)?read(m,"intentMultiAmt"):1);
         if(m.id.equals("Hexaghost")) { result.put("active_orbs",read(m,"orbActiveCount"));result.put("burn_upgraded",read(m,"burnUpgraded")); }
+        return result;
+    }
+    static List<Integer> collectorSlots(AbstractMonster collector,List<AbstractMonster> source) {
+        var slots=(Map<?,?>)read(collector,"enemySlots");
+        var result=new ArrayList<Integer>(2);
+        for (int slot : new int[]{2,1}) { // left to right
+            var child=slots.get(slot);
+            int index=-1;
+            if(child!=null) {
+                for(int i=0;i<source.size();i++)if(source.get(i)==child){index=i;break;}
+                if(index<0 || !source.get(index).id.equals("TorchHead"))
+                    throw new IllegalStateException("Unmapped Collector enemy slot " + slot);
+            }
+            result.add(index);
+        }
         return result;
     }
     public static Map<String,Object> relic(com.megacrit.cardcrawl.relics.AbstractRelic r) {
@@ -112,6 +129,11 @@ public final class HeadlessCombatExport {
             Object used=read(r,"usedThisCombat");
             if(!(used instanceof Boolean))throw new IllegalStateException("Invalid Centennial Puzzle latch");
             fields.put("CentennialPuzzle.usedThisCombat",used);
+        }
+        if(r.relicId.equals("Emotion Chip")) {
+            Object pulse=read(r,"pulse");
+            if(!(pulse instanceof Boolean))throw new IllegalStateException("Invalid Emotion Chip pulse");
+            fields.put("EmotionChip.pulse",pulse);
         }
         if(r.relicId.equals("OrangePellets")) {
             // These three latches are static in this game's OrangePellets,
@@ -874,7 +896,12 @@ public final class HeadlessCombatExport {
         for (int i=0;i<p.potions.size();i++)potions.add(obj("id",p.potions.get(i).ID,"slot",i));
         for (var orb:p.orbs)orbs.add(orb(orb));
         for (var orb:am.orbsChanneledThisCombat)channeled.add(orb(orb));
-        for (var m:AbstractDungeon.getMonsters().monsters)monsters.add(monster(m)); // Keep dead slots and target indices.
+        var sourceMonsters=AbstractDungeon.getMonsters().monsters;
+        for (var m:sourceMonsters) {
+            var row=monster(m);
+            if(m.id.equals("TheCollector"))row.put("enemy_slots",collectorSlots(m,sourceMonsters));
+            monsters.add(row); // Keep dead slots and target indices.
+        }
         var player=obj("chosen_class_name",p.chosenClass.name(),"creature",creature(p),"game_hand_size",p.gameHandSize,
                 "energy_manager_energy",p.energy.energy,"energy_panel_total_energy",EnergyPanel.totalCount,"damaged_this_combat",p.damagedThisCombat,
                 "is_ending_turn",p.isEndingTurn,"card_in_use",(single!=null || fetch!=null || headbutt) && p.cardInUse!=null?card(p.cardInUse):null,"limbo",cards(p.limbo.group),"max_orbs",p.maxOrbs,"stance",p.stance.ID,

@@ -291,9 +291,11 @@ void writeStateKey(Writer &out,const BattleContext &b,const std::array<int,5> *s
     if(logical && p.hasStatus<PS::SURROUNDED>() && target>=0 && target<5)target=sourceOrder->at(target);
     const bool artOfWar=b.headlessRngKnown && p.hasRelic<R::ART_OF_WAR>();
     const auto playerRow=[&](auto... values) {
-        out.list(sizeof...(values)+artOfWar,[&](auto &inner) {
+        const bool kite=p.hasRelic<R::HOVERING_KITE>();
+        out.list(sizeof...(values)+artOfWar+kite,[&](auto &inner) {
             (inner.value(values),...);
             if(artOfWar)inner.row(p.artOfWarGainEnergyNext,p.artOfWarFirstTurn);
+            if(kite)inner.value(p.hoveringKiteTriggered);
         });
     };
     playerRow(int(p.cc),p.gold,p.curHp,p.maxHp,p.energy,p.energyPerTurn,p.cardDrawPerTurn,int(p.stance),p.orbSlots,
@@ -326,7 +328,7 @@ void writeStateKey(Writer &out,const BattleContext &b,const std::array<int,5> *s
         // slots are unselectable; all on-death actions have already drained here.
         // Half-dead Darklings/Awakened One retain their complete power state.
         const bool dead=b.headlessRngKnown && m.curHp<=0 && !m.halfDead;
-        out.list(logical?30:28,[&](auto &inner) {
+        out.list((logical?30:28) + m.sourceMoveState*(1+(m.id==MonsterId::CORRUPT_HEART)),[&](auto &inner) {
             auto values=[&](auto... v){(inner.value(v),...);};
             values(int(m.id),slot,m.curHp,m.maxHp,m.block,m.isEscapingB,m.halfDead,m.escapeNext,int(m.moveHistory[0]),pastMove);
             if(dead) {
@@ -337,6 +339,10 @@ void writeStateKey(Writer &out,const BattleContext &b,const std::array<int,5> *s
             }
             inner.value(miscInfo);
             if(logical)values(b.monsters.extraRollMoveOnTurn.test(i),b.monsters.skipTurn.test(i));
+            if(m.sourceMoveState) {
+                inner.value(true);
+                if(m.id==MonsterId::CORRUPT_HEART)inner.value(m.heartBuffCount);
+            }
         });
     };
     if(logical) {

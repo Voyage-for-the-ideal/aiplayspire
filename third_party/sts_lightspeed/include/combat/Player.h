@@ -107,7 +107,8 @@ namespace sts {
         int16_t timesDamagedThisCombat = 0;
 
         // Emotion Chip: if we lost HP last turn, all orbs trigger their passive
-        int16_t lastDamageTaken = 0;
+        int16_t lastDamageTaken = 0; // Boolean Emotion Chip latch for exact-source battles.
+        bool hoveringKiteTriggered = false;
 
 
         template <RelicId r> void setHasRelic(bool value);

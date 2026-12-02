@@ -350,6 +350,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
     const int eliteDiffIdx = getTriIdx(bc.ascension, 3, 18);
     const int bossDiffIdx = getTriIdx(bc.ascension, 4, 19);
 
+    if(sourceMoveState) {
+        if(id==MonsterId::THE_COLLECTOR)miscInfo+=4; // takeTurn, even if the queued roll later aborts.
+        if(id==MonsterId::TIME_EATER)miscInfo&=~2; // first-turn speech latch.
+    }
     switch (moveHistory[0]) {
 
         // ************ ACID_SLIME_L ************
@@ -529,14 +533,28 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             break;
 
         case MMID::BRONZE_ORB_STASIS:
-            stasisAction(bc);
-            miscInfo = 1;
-            rollMove(bc);
+            if(sourceMoveState) {
+                bc.addToBot({[slot=idx](BattleContext &b) {
+                    auto &orb=b.monsters.arr[slot];
+                    if(orb.isTargetable())orb.stasisAction(b);
+                }});
+                bc.addToBot(Actions::RollMove(idx));
+            } else {
+                stasisAction(bc);
+                miscInfo=1;
+                rollMove(bc);
+            }
             break;
 
         case MMID::BRONZE_ORB_SUPPORT_BEAM:
-            bc.monsters.arr[1].addBlock(12);
-            rollMove(bc);
+            if(sourceMoveState) {
+                for(auto &ally:bc.monsters.arr)
+                    if(ally.id==MonsterId::BRONZE_AUTOMATON && ally.isTargetable())ally.addBlock(12);
+                bc.addToBot(Actions::RollMove(idx));
+            } else {
+                bc.monsters.arr[1].addBlock(12);
+                rollMove(bc);
+            }
             break;
 
 
@@ -1370,17 +1388,23 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             bc.addToBot( Actions::RollMove(idx) );
             break;
 
-        case MMID::THE_COLLECTOR_MEGA_DEBUFF: // 4
-            bc.addToBot( Actions::DebuffPlayer<PS::WEAK>(3, true) );
-            bc.addToBot( Actions::DebuffPlayer<PS::VULNERABLE>(3, true) );
-            bc.addToBot( Actions::DebuffPlayer<PS::FRAIL>(3, true) );
+        case MMID::THE_COLLECTOR_MEGA_DEBUFF: { // 4
+            const int amount=asc19 ? 5 : 3;
+            bc.addToBot( Actions::DebuffPlayer<PS::WEAK>(amount, true) );
+            bc.addToBot( Actions::DebuffPlayer<PS::VULNERABLE>(amount, true) );
+            bc.addToBot( Actions::DebuffPlayer<PS::FRAIL>(amount, true) );
+            if(sourceMoveState)miscInfo|=2;
             bc.addToBot( Actions::RollMove(idx) );
             break;
+        }
 
-        case MMID::THE_COLLECTOR_SPAWN: // 5, 1(initial spawn)
-            bc.addToBot( Actions::SpawnTorchHeads() );
+        case MMID::THE_COLLECTOR_SPAWN: { // 5, 1(initial spawn)
+            const bool initial=sourceMoveState && (miscInfo&1);
+            if(sourceMoveState)miscInfo&=~1;
+            bc.addToBot( Actions::SpawnTorchHeads(sourceMoveState,initial) );
             bc.addToBot( Actions::RollMove(idx) );
             break;
+        }
 
         // ************ THE GUARDIAN ************
 
@@ -1737,7 +1761,7 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             break;
 
         case MMID::TIME_EATER_HASTE:
-            miscInfo = true; // set have used haste true
+            if(!sourceMoveState)miscInfo = true; // Legacy snapshots without the selection latch.
             curHp = maxHp / 2;
             if (asc19) {
                 addBlock(32);
@@ -1772,33 +1796,42 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
 
         case MMID::DONU_BEAM:
             attackPlayerHelper(bc, asc4 ? 12 : 10, 2);
-            setMove(MonsterMoveId::DONU_CIRCLE_OF_POWER);
+            if(sourceMoveState) {
+                miscInfo=0;
+                bc.addToBot(Actions::RollMove(idx));
+            } else setMove(MMID::DONU_CIRCLE_OF_POWER);
             break;
 
         case MMID::DONU_CIRCLE_OF_POWER:
-            bc.monsters.arr[0].buff<MS::STRENGTH>(3); // shouldn't matter if deca is dead
-            buff<MS::STRENGTH>(3);
-            setMove(MonsterMoveId::DONU_BEAM);
+            for(auto &ally:bc.monsters.arr)
+                if(ally.isTargetable() && (ally.id==MonsterId::DONU || ally.id==MonsterId::DECA))
+                    ally.buff<MS::STRENGTH>(3);
+            if(sourceMoveState) {
+                miscInfo=1;
+                bc.addToBot(Actions::RollMove(idx));
+            } else setMove(MMID::DONU_BEAM);
             break;
 
         case MMID::DECA_BEAM:
             attackPlayerHelper(bc, asc4 ? 12 : 10, 2);
             bc.addToBot( Actions::MakeTempCardInDiscard(CardId::DAZED, 2) );
-            setMove(MonsterMoveId::DECA_SQUARE_OF_PROTECTION);
+            if(sourceMoveState) {
+                miscInfo=0;
+                bc.addToBot(Actions::RollMove(idx));
+            } else setMove(MMID::DECA_SQUARE_OF_PROTECTION);
             break;
 
-        case MMID::DECA_SQUARE_OF_PROTECTION: {
-            auto &deca = *this;
-            auto &donu = bc.monsters.arr[1];
-            deca.addBlock(16);
-            donu.addBlock(16);
-            if (asc19) {
-                deca.buff<MS::PLATED_ARMOR>(3);
-                donu.buff<MS::PLATED_ARMOR>(3);
-            }
-            setMove(MonsterMoveId::DECA_BEAM);
+        case MMID::DECA_SQUARE_OF_PROTECTION:
+            for(auto &ally:bc.monsters.arr)
+                if(ally.isTargetable() && (ally.id==MonsterId::DONU || ally.id==MonsterId::DECA)) {
+                    ally.addBlock(16);
+                    if(asc19)ally.buff<MS::PLATED_ARMOR>(3);
+                }
+            if(sourceMoveState) {
+                miscInfo=1;
+                bc.addToBot(Actions::RollMove(idx));
+            } else setMove(MMID::DECA_BEAM);
             break;
-        }
 
         case MMID::AWAKENED_ONE_DARK_ECHO:
             if (halfDead) {
@@ -1871,6 +1904,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             } else {
                 bc.player.debuff<PS::STRENGTH>(-1);
             }
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (lastMoveBefore(MonsterMoveId::SPIRE_SHIELD_SMASH) || lastMoveBefore(MonsterMoveId::INVALID)) {
                 setMove(MonsterMoveId::SPIRE_SHIELD_FORTIFY);
             } else {
@@ -1883,6 +1920,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
         case MMID::SPIRE_SHIELD_FORTIFY: // 2
             addBlock(30);
             bc.monsters.arr[1].addBlock(30);
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (lastMoveBefore(MonsterMoveId::SPIRE_SHIELD_SMASH) || lastMoveBefore(MonsterMoveId::INVALID)) {
                 setMove(MonsterMoveId::SPIRE_SHIELD_BASH);
             } else {
@@ -1907,6 +1948,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             } else {
                 bc.addToBot( Actions::MakeTempCardInDiscard(CardId::BURN, 2) );
             }
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (lastMoveBefore(MonsterMoveId::SPIRE_SPEAR_SKEWER)) {
                 setMove(MonsterMoveId::SPIRE_SPEAR_PIERCER);
             } else {
@@ -1918,6 +1963,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
         case MMID::SPIRE_SPEAR_PIERCER: // 2
             buff<MS::STRENGTH>(2);
             bc.monsters.arr[0].buff<MS::STRENGTH>(2);
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (lastMoveBefore(MonsterMoveId::SPIRE_SPEAR_SKEWER)) {
                 setMove(MonsterMoveId::SPIRE_SPEAR_BURN_STRIKE);
             } else {
@@ -1933,6 +1982,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
 
         case MMID::CORRUPT_HEART_BLOOD_SHOTS: // 1
             attackPlayerHelper(bc, 2, asc4 ? 15 : 12);
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (bc.getMonsterTurnNumber() % 3 == 0) {
                 setMove(MonsterMoveId::CORRUPT_HEART_BUFF);
             } else {
@@ -1945,7 +1998,7 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             // remove negative str and buff 2
             const auto newStr = std::max(0, getStatus<MS::STRENGTH>()) + 2;
             setStatus<MS::STRENGTH>(newStr);
-            const auto buffCount = bc.getMonsterTurnNumber() / 3;
+            const auto buffCount = sourceMoveState ? ++heartBuffCount : bc.getMonsterTurnNumber() / 3;
             switch (buffCount) {
                 case 1:
                     buff<MS::ARTIFACT>(2);
@@ -1981,6 +2034,10 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
 
         case MMID::CORRUPT_HEART_ECHO: // 2
             attackPlayerHelper(bc, asc4 ? 45 : 40);
+            if(sourceMoveState) {
+                bc.addToBot(Actions::RollMove(idx));
+                break;
+            }
             if (bc.getMonsterTurnNumber() % 3 == 0) {
                 setMove(MonsterMoveId::CORRUPT_HEART_BUFF);
             } else {
@@ -2196,6 +2253,7 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
             // 3 stasis
             const auto haveUsedStasis = miscInfo;
             if (!haveUsedStasis && roll >= 25) {
+                if(sourceMoveState)monsterData=1;
                 return (MMID::BRONZE_ORB_STASIS);
 
             } else if (roll >= 70 && !lastTwoMoves(MMID::BRONZE_ORB_SUPPORT_BEAM)) {
@@ -3061,6 +3119,18 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
             // 4 mega debuff
             // 5 spawn
 
+            if(sourceMoveState) {
+                const int turns=monsterData>>2;
+                if(monsterData&1)return MMID::THE_COLLECTOR_SPAWN;
+                if(turns>=3 && !(monsterData&2))return MMID::THE_COLLECTOR_MEGA_DEBUFF;
+                const bool deadMinion=bc.monsters.arr[0].isDying() || bc.monsters.arr[1].isDying();
+                // Initial move 1 and later move 5 share the execution handler.
+                const bool lastWasResummon=turns>1 && lastMove(MMID::THE_COLLECTOR_SPAWN);
+                if(roll<=25 && deadMinion && !lastWasResummon)return MMID::THE_COLLECTOR_SPAWN;
+                if(roll<=70 && !lastTwoMoves(MMID::THE_COLLECTOR_FIREBALL))return MMID::THE_COLLECTOR_FIREBALL;
+                return lastMove(MMID::THE_COLLECTOR_BUFF)?MMID::THE_COLLECTOR_FIREBALL:MMID::THE_COLLECTOR_BUFF;
+            }
+
             // first turn always spawn
             if (firstTurn()) {
                 return (MMID::THE_COLLECTOR_SPAWN);
@@ -3382,9 +3452,10 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
             // 3 ripple
             // 4 head slam
             // 5 haste
-            const bool usedHaste = miscInfo;
+            const bool usedHaste = miscInfo&1;
             const bool underHalfHp = curHp < maxHp/2;
             if (!usedHaste && underHalfHp) {
+                if(sourceMoveState)monsterData|=1;
                 return MonsterMoveId::TIME_EATER_HASTE;
             }
 
@@ -3418,13 +3489,11 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
             return MonsterMoveId::TIME_EATER_RIPPLE;
         }
 
-        case MonsterId::DECA: {
-            return MonsterMoveId::DECA_BEAM;
-        }
+        case MonsterId::DECA:
+            return !sourceMoveState || monsterData ? MMID::DECA_BEAM : MMID::DECA_SQUARE_OF_PROTECTION;
 
-        case MonsterId::DONU: {
-            return MonsterMoveId::DONU_CIRCLE_OF_POWER;
-        }
+        case MonsterId::DONU:
+            return sourceMoveState && monsterData ? MMID::DONU_BEAM : MMID::DONU_CIRCLE_OF_POWER;
 
         case MonsterId::AWAKENED_ONE: {
             // 1 slash
@@ -3480,6 +3549,13 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
         }
 
         case MonsterId::CORRUPT_HEART: {
+            if(sourceMoveState) {
+                switch(monsterData++ % 3) {
+                case 0: return bc.aiRng.randomBoolean()?MMID::CORRUPT_HEART_BLOOD_SHOTS:MMID::CORRUPT_HEART_ECHO;
+                case 1: return lastMove(MMID::CORRUPT_HEART_ECHO)?MMID::CORRUPT_HEART_BLOOD_SHOTS:MMID::CORRUPT_HEART_ECHO;
+                default: return MMID::CORRUPT_HEART_BUFF;
+                }
+            }
             if (firstTurn()) {
                 return MonsterMoveId::CORRUPT_HEART_DEBILITATE;
             }
@@ -3492,6 +3568,13 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
         }
 
         case MonsterId::SPIRE_SHIELD: {
+            if(sourceMoveState) {
+                switch(monsterData++ % 3) {
+                case 0: return bc.aiRng.randomBoolean()?MMID::SPIRE_SHIELD_FORTIFY:MMID::SPIRE_SHIELD_BASH;
+                case 1: return lastMove(MMID::SPIRE_SHIELD_BASH)?MMID::SPIRE_SHIELD_FORTIFY:MMID::SPIRE_SHIELD_BASH;
+                default: return MMID::SPIRE_SHIELD_SMASH;
+                }
+            }
             // 1 bash
             // 2 fortify
             // 3 smash
@@ -3503,6 +3586,13 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
         }
 
         case MonsterId::SPIRE_SPEAR: {
+            if(sourceMoveState) {
+                switch(monsterData++ % 3) {
+                case 0: return lastMove(MMID::SPIRE_SPEAR_BURN_STRIKE)?MMID::SPIRE_SPEAR_PIERCER:MMID::SPIRE_SPEAR_BURN_STRIKE;
+                case 1: return MMID::SPIRE_SPEAR_SKEWER;
+                default: return bc.aiRng.randomBoolean()?MMID::SPIRE_SPEAR_PIERCER:MMID::SPIRE_SPEAR_BURN_STRIKE;
+                }
+            }
             if (firstTurn()) {
                 return MonsterMoveId::SPIRE_SPEAR_BURN_STRIKE;
             }
@@ -3610,6 +3700,7 @@ void Monster::spawnBronzeOrbs(BattleContext &bc) {
     notifyMonsterSpawn(bc,2,200);
     orb1.construct(bc, MonsterId::BRONZE_ORB, 0);
     orb2.construct(bc, MonsterId::BRONZE_ORB, 2);
+    orb1.sourceMoveState=orb2.sourceMoveState=bc.headlessRngKnown;
 
     orb1.buff<MS::MINION>();
     orb2.buff<MS::MINION>();
@@ -3722,8 +3813,25 @@ void Monster::returnStasisCard(BattleContext &bc) {
     assert(stasisCard.id != CardId::INVALID);
 #endif
 
-    bc.cards.notifyAddCardToCombat(stasisCard);
-    bc.moveToHandHelper(stasisCard);
+    if(bc.headlessRngKnown) {
+        // StasisPower returns a stat-equivalent copy with the original UUID.
+        // Hand capacity is tested by onDeath, before the queued return runs.
+        const bool toDiscard=bc.cards.cardsInHand==CardManager::MAX_HAND_SIZE;
+        auto returned=stasisCard;
+        returned.retain=false;
+        removeStatus<MS::STASIS>();
+        bc.addToBot({[returned,toDiscard](BattleContext &b) {
+            b.cards.notifyAddCardToCombat(returned);
+            if(toDiscard) {
+                auto copy=returned;
+                copy.costForTurn=copy.cost;
+                b.cards.moveToDiscardPile(copy);
+            } else b.moveToHandHelper(returned);
+        }});
+    } else {
+        bc.cards.notifyAddCardToCombat(stasisCard);
+        bc.moveToHandHelper(stasisCard);
+    }
     stasisCard = {CardId::INVALID};
 }
 

@@ -873,7 +873,9 @@ void BattleContext::playCardQueueItem(CardQueueItem playItem) {
             c.freeToPlayOnce = true;
         }
 
-        if (c.requiresTarget()) {
+        // Desktop selects its target through CardCommand (which turns the
+        // player). Headless GameKernel only enqueues CardQueueItem.
+        if (c.requiresTarget() && !item.autoplay && !item.purgeOnUse && !headlessRngKnown) {
             player.lastTargetedMonster = item.target;
         }
 
@@ -3663,6 +3665,10 @@ void BattleContext::noOpRollMove() {
 void BattleContext::onManualDiscard(const CardInstance &c) {
     if(player.hasRelic<R::TOUGH_BANDAGES>())addToBot(Actions::GainBlock(3));
     if(player.hasRelic<R::TINGSHA>())addToBot(Actions::DamageRandomEnemy(3));
+    if (!turnHasEnded && player.hasRelic<R::HOVERING_KITE>() && !player.hoveringKiteTriggered) {
+        player.hoveringKiteTriggered = true;
+        addToBot(Actions::GainEnergy(1));
+    }
     for(int i=0;i<cards.cardsInHand;++i)if(cards.hand[i].id==CardId::EVISCERATE)
         cards.hand[i].costForTurn=std::max(0,int(cards.hand[i].costForTurn)-1);
     for(auto *pile:{&cards.drawPile,&cards.discardPile})for(auto &card:*pile)

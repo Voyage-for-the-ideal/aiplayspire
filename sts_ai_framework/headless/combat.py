@@ -440,11 +440,30 @@ def _headbutt_evidence(snapshot):
                 'turn_cost':card['cost_for_turn'],'free':card['free_to_play_once'],'retain':card['retain'],'target':target}}
 
 
+_AUDITED_MONSTER_FLAGS = {
+    'TheCollector': ('initialSpawn', 'ultUsed'),
+    'TimeEater': ('usedHaste', 'firstTurn'),
+    'BronzeOrb': ('usedStasis',),
+    'Donu': ('isAttacking',), 'Deca': ('isAttacking',),
+    'CorruptHeart': ('isFirstMove',),
+}
+_AUDITED_MONSTER_COUNTS = {
+    'TheCollector': ('turnsTaken',), 'SpireShield': ('moveCount',),
+    'SpireSpear': ('moveCount',), 'CorruptHeart': ('moveCount', 'buffCount'),
+}
+
+
 def _private_invariants(snapshot):
     """Keep unmapped primitive source facts stable until an explicit adapter exists."""
     out = {}; p = snapshot["player_state"]
     def add(key, row, *, owner_hp=None, owner_slot=None):
         values = dict(row.get("_private", {}))
+        for relic, field in (('HoveringKite', 'HoveringKite.triggeredThisTurn'),
+                             ('Emotion Chip', 'EmotionChip.pulse')):
+            if key == 'relic:' + relic:
+                if type(values.get(field)) is not bool:
+                    raise HeadlessContractError('Invalid latch: ' + field)
+                del values[field]  # Imported and compared in the native key.
         if key == 'relic:OrangePellets':
             keys=['OrangePellets.'+kind for kind in ('ATTACK','SKILL','POWER')]
             if any(type(values.get(k)) is not bool for k in keys) or all(values[k] for k in keys):
@@ -509,6 +528,22 @@ def _private_invariants(snapshot):
             values.pop('Nemesis.fireTimer', None)  # Particle-emission clock, not a combat timer.
             _int(values.get('Nemesis.scytheCooldown'), 'Nemesis.scytheCooldown', -1000000, 2)
             del values['Nemesis.scytheCooldown']  # Advances in the exact native key.
+        if key.startswith('monster:'):
+            identity = row['creature']['id']
+            for field in _AUDITED_MONSTER_FLAGS.get(identity, ()):
+                name = identity + '.' + field
+                if type(values.get(name)) is not bool:
+                    raise HeadlessContractError('Invalid latch: ' + name)
+                del values[name]
+            for field in _AUDITED_MONSTER_COUNTS.get(identity, ()):
+                name = identity + '.' + field
+                _int(values.get(name), name, 0, 1000000)
+                del values[name]
+            if identity == 'TorchHead':
+                timer = values.get('TorchHead.fireTimer')
+                if type(timer) not in (int, float) or not math.isfinite(timer):
+                    raise HeadlessContractError('Invalid Torch Head particle timer')
+                del values['TorchHead.fireTimer']
         if key.startswith('monster:') and key.endswith(':TheCollector'):
             timer=values.get('TheCollector.fireTimer')
             if type(timer) not in (int,float) or not math.isfinite(timer):
@@ -668,18 +703,14 @@ def _private_invariants(snapshot):
         for power in m["creature"]["powers"]:
             add(f'monster-power:{position}:' + power["power_id"], power,
                 owner_hp=m['creature']['current_health'],owner_slot=i)
+            if power['power_id'] == 'Stasis' and m['creature']['current_health'] > 0:
+                card = power['card']
+                add('combat:' + card['uuid'], card)
     return out
 
 
 def _private_match(expected, snapshot, command=None, *, bronze_birth=False):
     actual = _private_invariants(snapshot)
-    if isinstance(command,dict) and command.get('type')=='END':
-        key='relic:HoveringKite';field='HoveringKite.triggeredThisTurn'
-        if key in expected or key in actual:
-            before=expected.get(key,{});after=actual.get(key,{})
-            if set(before)!={field} or set(after)!={field} or type(before[field]) is not bool or after[field] is not False:
-                return False
-            expected=dict(expected);actual=dict(actual);expected.pop(key);actual.pop(key)
     if any(actual.get(key) != value for key, value in expected.items()): return False
     for key in actual.keys()-expected.keys():
         # The checked native projection/roster/RNG proves these exact new slime
@@ -1003,9 +1034,21 @@ def validate_selection_import(frame, fingerprint):
 _BATTLE_PILES = ('hand','draw_pile','discard_pile','exhaust_pile')
 
 
+def _stasis_uuids(snapshot):
+    result = {}
+    for i, row in enumerate(snapshot.get('cur_map_node_state', {}).get('monster_data', ())):
+        creature = row['creature']
+        if creature['id'] == 'BronzeOrb' and creature['current_health'] > 0:
+            for power in creature['powers']:
+                if power['power_id'] == 'Stasis':
+                    result[str(i)] = power['card']['uuid']
+    return result
+
+
 def _known_combat_uuids(snapshot):
     p=snapshot['player_state']
     seen={c['uuid'] for pile in (*_BATTLE_PILES,'master_deck') for c in p[pile]}
+    seen.update(_stasis_uuids(snapshot).values())
     pending=p.get('card_in_use')
     if pending:seen.add(pending['uuid'])
     for key in ('grid_card_select_screen_state','hand_select_screen_state'):
@@ -1469,6 +1512,7 @@ def verify_combat_effect(plan, after, fingerprint):
         and fingerprint.get("native_key") == predicted["expected_native_key"]
         and extras == predicted["unmodelled_rng"] and _private_match(
             predicted["source_private_invariants"], s, json.loads(plan.command_json),bronze_birth=bronze_birth)
+        and _stasis_uuids(s) == predicted.get("expected_stasis_uuids", {})
         and bronze_ok
         and _lagavulin_progress(plan.before.snapshot, s, json.loads(plan.command_json))
         and _thief_progress(plan.before.snapshot, s, json.loads(plan.command_json))

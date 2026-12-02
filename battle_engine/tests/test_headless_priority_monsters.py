@@ -39,7 +39,9 @@ def awakened():
 class PriorityMonsterInvariantsTests(unittest.TestCase):
     def test_collector_ignores_animation_only(self):
         s, m = snapshot('TheCollector', 1, 'ATTACK',
-                        {'TheCollector.fireTimer':0.07, 'TheCollector.turnCount':1})
+                        {'TheCollector.fireTimer':0.07, 'TheCollector.turnCount':1,
+                         'TheCollector.initialSpawn':True, 'TheCollector.ultUsed':False,
+                         'TheCollector.turnsTaken':0})
         original = _private_invariants(s)
         m['_private']['TheCollector.fireTimer'] = 0.03
         self.assertTrue(_private_match(original, s))
@@ -100,7 +102,9 @@ class PriorityMonsterNativeTests(unittest.TestCase):
 
     @staticmethod
     def monster(key):
-        return next(row for row in key if isinstance(row, list) and len(row) == 30)
+        # The logical roster header is followed by the monster rows.
+        i=next(i for i,row in enumerate(key) if isinstance(row,list) and row[0:1]==['logical-source-targets-v1'])
+        return key[i+1]
 
     def test_maw_roar_advances_source_counter_and_nom_uses_it(self):
         s, m = maw()
@@ -131,7 +135,8 @@ class PriorityMonsterNativeTests(unittest.TestCase):
         self.assertFalse(self.worker.execute({'operation':'fingerprint','snapshot':s},1000)['supported'])
 
     def test_time_warp_zero_is_present_and_counts_the_first_card(self):
-        s, _ = snapshot('TimeEater', 1, 'ATTACK', {}, [{'power_id':'Time Warp','amount':0}])
+        s, _ = snapshot('TimeEater', 1, 'ATTACK', {'TimeEater.usedHaste':False, 'TimeEater.firstTurn':True},
+                        [{'power_id':'Time Warp','amount':0}])
         initial = self.monster(self.execute(s)['native_key'])
         result = self.execute(s, {'type':'CARD','card_index':0,'monster_index':0})
         after = self.monster(result['expected_native_key'])

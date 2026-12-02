@@ -458,6 +458,9 @@ void Monster::die(BattleContext &bc) {
                 bc.addToTop(Actions::SuicideAction(i,false));
     }
 
+    if((id==MonsterId::SPIRE_SHIELD || id==MonsterId::SPIRE_SPEAR) && bc.monsters.monstersAlive>0)
+        bc.player.removeStatus<PS::SURROUNDED>();
+
     const bool pendingRebirth=bc.headlessRngKnown && std::any_of(
         bc.monsters.arr.begin(),bc.monsters.arr.begin()+bc.monsters.monsterCount,
         [](const Monster &m){return m.id==MonsterId::AWAKENED_ONE && m.halfDead;});
@@ -844,13 +847,6 @@ int Monster::calculateDamageToPlayer(const BattleContext &bc, int baseDamage) co
     const auto &p = bc.player;
     auto damage = static_cast<float>(baseDamage + getStatus<MS::STRENGTH>());
 
-    if (p.hasStatus<PS::SURROUNDED>()) { // todo this is probably wrong
-        const bool facingSelf = p.lastTargetedMonster == idx || bc.monsters.arr[p.lastTargetedMonster].isDeadOrEscaped();
-        if (!facingSelf) {
-            damage *= 1.5;
-        }
-    }
-
     if (hasStatus<MS::WEAK>()) {
         if (p.hasRelic<RelicId::PAPER_KRANE>()) {
             damage *= 0.6f;
@@ -871,13 +867,15 @@ int Monster::calculateDamageToPlayer(const BattleContext &bc, int baseDamage) co
         damage *= 2;
     }
 
-    // apply backIdx attack for spire guard elites
-
     if (p.hasStatus<PS::INTANGIBLE>()) {
         damage = std::min(damage, static_cast<float>(1));
     }
 
-    return std::max(static_cast<int>(std::floor(damage)), 0);
+    const int normal=std::max(static_cast<int>(std::floor(damage)), 0);
+    if(p.hasStatus<PS::SURROUNDED>() && p.lastTargetedMonster!=idx &&
+            (id==MonsterId::SPIRE_SHIELD || id==MonsterId::SPIRE_SPEAR))
+        return normal + normal/2; // Java scales DamageInfo.output after integer rounding.
+    return normal;
 }
 
 void Monster::attackPlayerHelper(BattleContext &bc, int baseDamage, int times) {

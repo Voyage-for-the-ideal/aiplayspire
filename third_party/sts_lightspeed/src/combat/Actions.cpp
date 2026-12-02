@@ -271,13 +271,13 @@ Action Actions::MakeTempCardInDrawPile(const CardInstance &c, int amount, bool s
     // the random calculation is done in an effect so it be wrong to do it here?
     return {[=](BattleContext &bc) {
         for (int i = 0; i < amount; ++i) {
-            if (shuffleInto) {
-                CardInstance card(c);
-                bc.configureCostsOnNewCard(card);
-                const int idx = bc.cards.drawPile.empty() ? 0 : bc.cardRandomRng.random(static_cast<int>(bc.cards.drawPile.size()-1));
-                bc.cards.createTempCardInDrawPile(idx, card);
-            }
-            // todo else
+            CardInstance card(c);
+            bc.configureCostsOnNewCard(card);
+            const int size=static_cast<int>(bc.cards.drawPile.size());
+            // The top is the back of the pile. Spire Spear's A18 Burns go
+            // directly there; only random insertion uses cardRandomRng.
+            const int idx=!shuffleInto ? size : size==0 ? 0 : bc.cardRandomRng.random(size-1);
+            bc.cards.createTempCardInDrawPile(idx, card);
         }
     }};
 }
@@ -791,8 +791,26 @@ Action Actions::SummonGremlins() {
     }};
 }
 
-Action Actions::SpawnTorchHeads() {
+Action Actions::SpawnTorchHeads(bool exact,bool initial) {
     return {[=] (BattleContext &bc) {
+        if(exact) {
+            // Java enumerates enemySlots keys 1, 2. Key 1 is the rightmost head.
+            for(int slot:{1,0}) {
+                auto &m=bc.monsters.arr[slot];
+                if(!initial && !m.isDying())continue;
+                notifyMonsterSpawn(bc,slot,slot==0?-470:-285);
+                m=Monster();
+                bc.monsterHpRng.random(38,40); // superclass constructor, followed by setHp
+                m.construct(bc,MonsterId::TORCH_HEAD,slot);
+                m.setMove(MMID::TORCH_HEAD_TACKLE); // constructor
+                m.rollMove(bc); // SpawnMonsterAction.init()
+                m.buff<MS::MINION>();
+                if(bc.player.hasRelic<R::PHILOSOPHERS_STONE>())m.buff<MS::STRENGTH>(1);
+                ++bc.monsters.monstersAlive;
+            }
+            bc.monsters.monsterCount=std::max(3,bc.monsters.monsterCount);
+            return;
+        }
         const auto spawnCount = 3-bc.monsters.monstersAlive;
 #ifdef sts_asserts
         assert(spawnCount > 0);

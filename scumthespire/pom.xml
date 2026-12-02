@@ -5,7 +5,7 @@
 
     <groupId>autoplay</groupId>
     <artifactId>BattleAiMod</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
     <packaging>jar</packaging>
     <name>Battle Ai Mod</name>
     <description>Automatic combat for Windows x64. Use Start Steve in battle, or enable Auto-Start AI on Battle in the mod settings. The embedded C++ engine uses layered-v1 via JNI. FAST, BALANCED and DEEP change the search budget, not the algorithm. No external search server is required.</description>

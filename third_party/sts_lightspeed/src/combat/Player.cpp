@@ -538,7 +538,7 @@ void Player::hpWasLost(BattleContext &bc, int amount, bool selfDamage) {
     // Emotion Chip listens to wasHPLost, including self-damage and direct
     // HP-loss effects, not only unblocked enemy attacks.
     if (hasRelic<RelicId::EMOTION_CHIP>()) {
-        lastDamageTaken += amount;
+        lastDamageTaken = 1;
     }
 
     bool wasBloodied = curHp <= maxHp/2;
@@ -810,10 +810,14 @@ void Player::applyStartOfTurnRelics(BattleContext &bc) {
         // if we lost HP last turn, all orbs trigger their passive at the
         // start of this turn
         if (lastDamageTaken > 0) {
-            const int orbCount = bc.player.getOrbCount();
-            for (int i = 0; i < orbCount; ++i) {
-                bc.addToBot(Actions::TriggerOrbPassive(i, 1));
-            }
+            // Impulse is queued here; it visits the orbs present when it runs,
+            // enqueuing their effects behind work already in the action queue.
+            bc.addToBot({[](BattleContext &b) {
+                auto &p = b.player;
+                const int count = p.getOrbCount();
+                for (int i = 0; i < count; ++i) p.triggerOrbPassive(b, i);
+                if (count && p.hasRelic<R::GOLD_PLATED_CABLES>()) p.triggerOrbPassive(b, 0);
+            }});
         }
         lastDamageTaken = 0;
     }
@@ -850,6 +854,8 @@ void Player::applyStartOfTurnRelics(BattleContext &bc) {
     if (hasRelic<R::MERCURY_HOURGLASS>()) {
         bc.addToBot( Actions::DamageAllEnemy(3) );
     }
+
+    if (hasRelic<R::HOVERING_KITE>()) hoveringKiteTriggered = false;
 
     if (hasRelic<R::NECRONOMICON>()) {
         haveUsedNecronomiconThisTurn = false;
