@@ -50,6 +50,12 @@ public class NativeBattleSmoke {
             CardCrawlGame.mode=CardCrawlGame.GameMode.GAMEPLAY;
             return;
         }
+        String cardIndexCase=System.getProperty("aiplayspire.cardIndexCase");
+        if (cardIndexCase != null) {
+            started = true;
+            CardIndexSmoke.run(cardIndexCase);
+            return;
+        }
         String selectorCase=System.getProperty("aiplayspire.selectorCase");
         if (selectorCase!=null) {
             if (selector==null) selector=new SelectorSmoke(selectorCase);

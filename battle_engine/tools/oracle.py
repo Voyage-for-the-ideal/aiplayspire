@@ -70,6 +70,8 @@ def main(argv=None):
     parser.add_argument("--game-dir",type=Path,required=True)
     parser.add_argument("--snapshot",type=Path,required=True)
     parser.add_argument("--battle-jar",type=Path,default=ROOT.parent/"scumthespire/target/BattleAiMod.jar")
+    parser.add_argument("--savestate-jar", type=Path, help="Candidate SaveStateMod for the isolated game")
+    parser.add_argument("--ludicrous-jar", type=Path, help="Candidate LudicrousSpeed for the isolated game")
     parser.add_argument("--segment-length",type=int,choices=(1,2,4),default=1)
     parser.add_argument("--tactical-ordering",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--profile",choices=("FAST","BALANCED","DEEP"),default="BALANCED")
@@ -80,11 +82,12 @@ def main(argv=None):
     mode.add_argument("--full-fight",action="store_true")
     mode.add_argument("--selector-case",choices=("meditate","meditate-plus","exhume","exhume-single","forethought","forethought-plus",
                                                "forethought-zero","omniscience","omniscience-attack","omniscience-scry"))
+    mode.add_argument("--card-index-case", choices=("hand", "dual-wield", "armaments"))
     parser.add_argument("--auto-start",action="store_true")
     parser.add_argument("--keep-runtime",action="store_true",help="Keep copied game binaries in addition to traces and diagnostics")
     parser.add_argument("--timeout",type=int,default=120)
     args=parser.parse_args(argv)
-    if args.selector_case and (args.test_takeover or args.auto_start):
+    if (args.selector_case or args.card_index_case) and (args.test_takeover or args.auto_start):
         parser.error("Selector replay drives its own commands; omit takeover and autostart options")
     game=args.game_dir.resolve(strict=True)
     out=ROOT/"out"; out.mkdir(exist_ok=True)
@@ -92,15 +95,20 @@ def main(argv=None):
     mods=runtime/"mods"; mods.mkdir()
     for name in ("ModTheSpire.jar","desktop-1.0.jar"): shutil.copy2(game/name,runtime/name)
     enabled=["BaseMod.jar","StSLib.jar","SaveStateMod.jar","LudicrousSpeed.jar","BattleAiMod.jar"]
-    for name in enabled: shutil.copy2(args.battle_jar if name=="BattleAiMod.jar" else game/"mods"/name,mods/name)
+    candidates = {"BattleAiMod.jar": args.battle_jar, "SaveStateMod.jar": args.savestate_jar,
+                  "LudicrousSpeed.jar": args.ludicrous_jar}
+    for name in enabled:
+        shutil.copy2(candidates.get(name) or game / "mods" / name, mods / name)
     shutil.copytree(game/"jre",runtime/"jre")
     freeze_oracle_preferences(game/"preferences",runtime/"preferences")
     guard=build_input_guard(game,runtime/"test-classes")
     source=Path(__file__).with_name("vanilla_support")/"NativeBattleSmoke.java"
     cp=os.pathsep.join(map(str,[runtime/"ModTheSpire.jar",runtime/"desktop-1.0.jar",mods/"*",runtime/"test-classes"]))
-    subprocess.run(["javac","--release","8","-classpath",cp,"-d",str(runtime/"test-classes"),str(source),str(source.with_name("SelectorSmoke.java"))],check=True)
+    smoke_classes = ("NativeBattleSmoke", "SelectorSmoke", "CardIndexSmoke")
+    smoke_sources = [str(source.with_name(name + ".java")) for name in smoke_classes]
+    subprocess.run(["javac","--release","8","-classpath",cp,"-d",str(runtime/"test-classes"),*smoke_sources],check=True)
     with ZipFile(guard,"a") as jar:
-        for name in ("NativeBattleSmoke","SelectorSmoke"):
+        for name in smoke_classes:
             klass=f"aiplayspire/offline/{name}.class"
             jar.write(runtime/"test-classes"/klass,klass)
     shutil.copy2(guard,mods/guard.name)
@@ -114,6 +122,7 @@ def main(argv=None):
     env["JAVA_TOOL_OPTIONS"]+=f' -Dbattleai.segmentLength={args.segment_length} -Daiplayspire.smokeAuto={str(args.auto_start).lower()} -Duser.home="{runtime}"'
     env["JAVA_TOOL_OPTIONS"]+=f" -Dbattleai.tacticalOrdering={str(args.tactical_ordering).lower()}"
     if args.selector_case: env["JAVA_TOOL_OPTIONS"]+=f" -Daiplayspire.selectorCase={args.selector_case}"
+    if args.card_index_case: env["JAVA_TOOL_OPTIONS"]+=f" -Daiplayspire.cardIndexCase={args.card_index_case}"
     if args.test_takeover: env["JAVA_TOOL_OPTIONS"]+=" -Daiplayspire.testTakeover=true"
     if args.max_expansions is not None: env["JAVA_TOOL_OPTIONS"]+=f" -Dbattleai.maxExpansions={args.max_expansions}"
     if args.budget_ms is not None: env["JAVA_TOOL_OPTIONS"]+=f" -Dbattleai.clientBudgetMs={args.budget_ms}"
@@ -128,7 +137,9 @@ def main(argv=None):
                 if trace.exists():
                     records=[json.loads(line) for line in trace.read_bytes().split(b"\n")[:-1]]
                     if any(row["kind"]=="error" for row in records): return 1
-                    expected="selector_verified" if args.selector_case else "terminal" if args.full_fight else "applied"
+                    expected = ("card_index_verified" if args.card_index_case else
+                                "selector_verified" if args.selector_case else
+                                "terminal" if args.full_fight else "applied")
                     if any(row["kind"]==expected for row in records) and (not args.test_takeover or (runtime/"takeover-verified").is_file()):
                         if args.selector_case:
                             import hashlib
@@ -151,7 +162,8 @@ def main(argv=None):
                                 potions_used=sum(json.loads(r["command"])["type"]=="POTION" for r in responses) if all("command" in r for r in responses) else None,
                                 settings={k:v for k,v in next(r for r in records if r["kind"]=="request").items() if k not in ("session","kind")})
                             (runtime/"battle-result.json").write_text(json.dumps(evidence,indent=2))
-                        print(f"Verified {expected} in real game via JNI; trace: {trace}");return 0
+                        path = "via SaveState" if args.card_index_case else "via JNI"
+                        print(f"Verified {expected} in real game {path}; trace: {trace}");return 0
                 time.sleep(.2)
             return 1
         finally:
