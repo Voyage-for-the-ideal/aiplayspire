@@ -926,6 +926,44 @@ class StructuredEventTests(unittest.TestCase):
         self.assertEqual(["Bash", "Defend_R", "Strike_R"],
                          [entry.id for entry in visible])
 
+    def test_reward_cards_use_action_indices_not_display_or_array_order(self):
+        state = make_state(choice_list=["same name", "same name", "bowl"])
+        state.screen_type = "CARD_REWARD"
+        state.card_reward_cards = [
+            Card.model_validate(card("Searing Blow", "same name", index=1, choice_index=1, upgrades=3)),
+            Card.model_validate(card("Bash", "same name", index=0, choice_index=0)),
+        ]
+        engine = FakeValueEngine()
+        Harness(engine)._get_model_card_decision(state)
+        self.assertEqual(["Bash", "Searing Blow+3", None, None],
+                         [option["target"] for option in engine.choices])
+        self.assertEqual("singing_bowl", engine.choices[2]["action"])
+
+        state.card_reward_cards = [Card.model_validate(card("Bash")),
+                                   Card.model_validate(card("Searing Blow", index=1, upgrades=3))]
+        Harness(engine)._get_model_card_decision(state)
+        self.assertEqual(["Bash", "Searing Blow+3"], [option["target"] for option in engine.choices[:2]])
+
+    def test_grid_preview_waits_for_confirm_without_reselecting_stale_cards(self):
+        state = make_state(choice_list=["bash"])
+        state.screen_type = "GRID"
+        state.grid_purpose = "upgrade"
+        state.grid_confirm_up = True
+        state.grid_cards = [Card.model_validate(card(choice_index=0))]
+        agent = Harness()
+        agent._pending_grid = {"floor": state.floor}
+        agent.intended_smith_card = "Bash"
+        with unittest.mock.patch.object(agent, "_prepare_grid_targets", side_effect=AssertionError):
+            self.assertEqual(ActionType.WAIT, agent.choose_action(state).type)
+            self.assertEqual("Bash", agent.intended_smith_card)
+            state.choice_list = []
+            self.assertEqual(ActionType.WAIT, agent.choose_action(state).type)
+            state.choice_list = ["confirm"]
+            action = agent.choose_action(state)
+        self.assertEqual((ActionType.CHOOSE, 0), (action.type, action.choice_index))
+        self.assertIsNone(agent.intended_smith_card)
+        self.assertIsNone(agent._pending_grid)
+
     def test_visible_card_info_resolves_reward_card(self):
         state = make_state(choice_list=["[Defend] Cost: 1"])
         state.screen_type = "CARD_REWARD"

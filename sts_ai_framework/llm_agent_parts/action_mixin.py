@@ -87,7 +87,7 @@ class ActionMixin:
                 getattr(state, "grid_purpose", "") == "generated_card_reward"
                 or pending_event.get("followup") == "GENERATED_CARD_GRID"
             )
-            if generated_card_grid and self.value_engine is not None:
+            if generated_card_grid and not state.grid_confirm_up and self.value_engine is not None:
                 print(Fore.MAGENTA + "正在使用本地价值网络 (Value Network) 进行生成卡牌选择..." + Style.RESET_ALL)
                 action = self._get_model_card_decision(state)
                 if action is not None:
@@ -267,13 +267,27 @@ class ActionMixin:
         if state.screen_type != "GRID":
             self._pending_grid = None
 
+    def _confirm_grid_selection(self, purpose: str) -> GameAction:
+        print(Fore.MAGENTA + f"GRID操作完成 ({purpose}), 点击确认..." + Style.RESET_ALL)
+        self._pending_grid = None
+        self.intended_purge_card = None
+        self.intended_smith_card = None
+        return GameAction(type=ActionType.CHOOSE, choice_index=0)
+
     def _handle_grid_selection(self, state: GameState):
         """Universal GRID card selection handler.
 
         Supports purge, upgrade, transform, duplicate with multi-card selection.
         Returns a GameAction or None (falls through to LLM).
         """
-        choice_list = getattr(state, "choice_list", None)
+        choice_list = state.choice_list or []
+        # CommunicationMod advertises confirm only while the live button is enabled.
+        confirm_available = bool(choice_list) and str(choice_list[0]).lower() == "confirm"
+        if state.grid_confirm_up:
+            # Preview can clear selectedCards and retain stale targets. Never re-select there.
+            if confirm_available:
+                return self._confirm_grid_selection(state.grid_purpose)
+            return GameAction(type=ActionType.WAIT)
         if not choice_list:
             return None
 
@@ -289,21 +303,8 @@ class ActionMixin:
                 return GameAction(type=ActionType.CANCEL)
             return None
 
-        # CommunicationMod emits ``confirm`` only when GridSelectConfirmButton
-        # is enabled. That live UI signal is authoritative; reflected
-        # selectedCards can lag behind it by a frame.
-        confirm_available = str(choice_list[0]).lower() == "confirm"
-
-        # Step 2: State machine for card selection
         if confirm_available:
-            # All cards selected, click confirm to finalize
-            print(Fore.MAGENTA +
-                f"GRID操作完成 ({purpose}), 点击确认..." +
-                Style.RESET_ALL)
-            self._pending_grid = None
-            self.intended_purge_card = None
-            self.intended_smith_card = None
-            return GameAction(type=ActionType.CHOOSE, choice_index=0)
+            return self._confirm_grid_selection(purpose)
 
         # Still need to select more cards
         if selected_count < num_to_select and selected_count < len(target_ids):

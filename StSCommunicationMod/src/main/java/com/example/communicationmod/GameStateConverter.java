@@ -170,7 +170,7 @@ public class GameStateConverter {
         // model decisions should use this field's stable ID and upgrade count.
         if (currentChoiceType == ChoiceScreenUtils.ChoiceType.CARD_REWARD) {
             state.put("card_reward_cards",
-                convertCardGroup(AbstractDungeon.cardRewardScreen.rewardGroup));
+                convertChoiceCardsToJson(AbstractDungeon.cardRewardScreen.rewardGroup, 0));
         }
 
         if (currentChoiceType == ChoiceScreenUtils.ChoiceType.EVENT) {
@@ -191,6 +191,7 @@ public class GameStateConverter {
                 (java.util.ArrayList<AbstractCard>) ReflectionHacks.getPrivate(
                     grid, GridCardSelectScreen.class, "selectedCards");
             state.put("grid_selected_count", selectedCards.size());
+            state.put("grid_confirm_up", grid.confirmScreenUp);
             state.put("grid_selected_cards", convertCardGroup(selectedCards));
 
             boolean forPurge = (boolean) ReflectionHacks.getPrivate(
@@ -231,7 +232,8 @@ public class GameStateConverter {
                 }
             }
             state.put("grid_purpose", purpose);
-            state.put("grid_cards", convertGridCardsToJson(grid));
+            int choiceOffset = ChoiceScreenUtils.isConfirmButtonAvailable() ? 1 : 0;
+            state.put("grid_cards", convertChoiceCardsToJson(grid.targetGroup.group, choiceOffset));
         }
 
         if (currentChoiceType == ChoiceScreenUtils.ChoiceType.COMBAT_REWARD) {
@@ -449,11 +451,11 @@ public class GameStateConverter {
         }
     }
 
-    private static List<Map<String, Object>> convertGridCardsToJson(GridCardSelectScreen grid) {
+    private static List<Map<String, Object>> convertChoiceCardsToJson(
+            List<AbstractCard> group, int choiceOffset) {
         List<Map<String, Object>> cards = new ArrayList<>();
-        int choiceOffset = ChoiceScreenUtils.isConfirmButtonAvailable() ? 1 : 0;
-        for (int i = 0; i < grid.targetGroup.group.size(); i++) {
-            Map<String, Object> card = new LinkedHashMap<>(convertCardToJson(grid.targetGroup.group.get(i), i));
+        for (int i = 0; i < group.size(); i++) {
+            Map<String, Object> card = new LinkedHashMap<>(convertCardToJson(group.get(i), i));
             card.put("choice_index", i + choiceOffset);
             cards.add(card);
         }

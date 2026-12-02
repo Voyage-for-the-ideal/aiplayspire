@@ -74,7 +74,8 @@ def _is_action_effective(prev_state, next_state, action) -> bool:
         return True
     if next_state.choice_list != prev_state.choice_list:
         return True
-    if next_state.grid_selected_count != prev_state.grid_selected_count:
+    if (next_state.grid_selected_count != prev_state.grid_selected_count
+            or next_state.grid_confirm_up != prev_state.grid_confirm_up):
         return True
     # 角色选择界面的字段变化（选角/难度调整不改变屏幕与选项列表）
     if getattr(next_state, "selected_character", None) != getattr(prev_state, "selected_character", None):

@@ -313,6 +313,10 @@ class DecisionMixin:
 
         choices = []
         reward_cards = getattr(state, "card_reward_cards", None) or []
+        reward_card_ids = {i: card.reference for i, card in enumerate(reward_cards)
+                           if card.choice_index is None}
+        reward_card_ids.update({card.choice_index: card.reference for card in reward_cards
+                                if card.choice_index is not None})
         grid_card_ids = {
             card.choice_index: card.reference
             for card in (getattr(state, "grid_cards", None) or [])
@@ -321,7 +325,9 @@ class DecisionMixin:
         unified_choices = self._build_unified_choices(state)
         for i, (choice_text, _) in enumerate(unified_choices):
             text = choice_text.lower()
-            if not generated_grid and ("skip" in text or "cancel" in text or "leave" in text):
+            if i in reward_card_ids and not generated_grid:
+                choices.append({"action": "pick_card", "target": reward_card_ids[i], "index": i})
+            elif not generated_grid and ("skip" in text or "cancel" in text or "leave" in text):
                 choices.append({"action": "skip", "target": None, "index": i})
             elif not generated_grid and "bowl" in text:
                 choices.append({"action": "singing_bowl", "target": None, "index": i})
@@ -329,8 +335,6 @@ class DecisionMixin:
                 card_id = choice_text
                 if i in grid_card_ids:
                     card_id = grid_card_ids[i]
-                elif i < len(reward_cards):
-                    card_id = reward_cards[i].reference
                 elif state.reward_card_ids and i < len(state.reward_card_ids):
                     card_id = state.reward_card_ids[i]
                 else:
