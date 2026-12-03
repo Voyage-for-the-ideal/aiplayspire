@@ -60,6 +60,15 @@ Maven JNI 契约和隔离的游戏实战见[实机步骤](../AUTOFIGHT.md)。Lin
 
 引擎角色和机制覆盖记录见 [NATIVE_CHARACTER_SUPPORT.md](NATIVE_CHARACTER_SUPPORT.md)；[旧架构报告](BATTLE_ENGINE_HISTORICAL.md)中的端口和命令不再是启动方式。
 
+### A15 双路提速批次
+
+`deploy/headless/run_search_speed_campaign.py` 用冻结的服务器档案和 `epoch-3.pth`，
+比较现役 worker／5 秒、直接编码状态键的候选 worker／5 秒、候选 worker／2.5 秒。
+先比同一组快照的固定展开数结果和计时，再用每职业 12 个相同种子双路跑整局、独立回放。
+分臂保留 `summary.json`，`decision.json` 按各职业正常终局、二幕通过、胜利和整批楼层、
+校验故障及有效终局吞吐选择本批配置。未通过快档门槛时按验证结果退回 5 秒；
+本批门槛不是生产级非劣检验。旧批次、验证和正式 800 局分别保留，生产默认模型和预算不变。
+
 ## A10 非战斗价值规则配对
 
 `--value-rule` 默认是 `legacy`。仅实验用的 `reach34-v1` 在 34 层前使用
