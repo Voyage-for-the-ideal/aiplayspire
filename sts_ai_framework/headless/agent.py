@@ -14,7 +14,7 @@ from battle_engine.profiles import TURN_POLICIES, TURN_POLICY, deployment_budget
 from battle_engine.worker import Worker
 from selectcard.src.value_rules import ValueRule
 from .collection import EpisodeWriter, validate_episode
-from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection
+from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection, verify_distilled_foreign_reward
 from .combat_search_config import configured_search_options, read_combat_search, verify_configured_limit
 from .interaction import IroncladInteractionBridge, verify_effect
 from .layout import module_path, runtime_files
@@ -96,12 +96,14 @@ def check_decision_progress(policy, run, raw, seen):
 
 def reusable_segment_step(snapshot, fingerprint, step):
     from battle_engine.state import context, projection
+    from battle_engine.state_keys import has_state_key, matching_state_keys
     if not snapshot or snapshot.get("is_screen_up") or not fingerprint.get("supported"): return False
+    if (not matching_state_keys(step,"required_native_key",fingerprint,"native_key")
+            or not has_state_key(step,"expected_native_key")): return False
     envelope = step["commands"][0]
     piles = {k:[c.get("uuid") for c in snapshot["player_state"][k]]
              for k in ("hand","draw_pile","discard_pile","exhaust_pile")}
-    return (step["required_native_key"] == fingerprint["native_key"]
-            and step["required_path_context"] == fingerprint["path_context"]
+    return (step["required_path_context"] == fingerprint["path_context"]
             and step["required_uuids"] == piles
             and envelope["expected_context"] == context(snapshot)
             and envelope["expected_before"] == projection(snapshot))
@@ -116,27 +118,36 @@ class HeadlessCollector:
     segment_length = 1
     value_rule = ValueRule.LEGACY
     output_root = None
+    packed_state_keys = True
 
     def __init__(self, root, launcher, native, checkpoint, *, max_actions=3000, ascension=10,
                  combat_search=TURN_POLICY, segment_length=1, tactical_ordering=True,
-                 value_rule=ValueRule.LEGACY, output_root=None):
+                 value_rule=ValueRule.LEGACY, output_root=None, packed_state_keys=True, experiment_repo=None):
         self.root = Path(root).resolve(); self.launcher = launcher; self.native = native
         check_permits(self.root)
         self.output_root = None
         self.value_rule = ValueRule(value_rule)
+        self.packed_state_keys = packed_state_keys
         if output_root is not None:
             self.output_root = Path(output_root).resolve(strict=True)
             reports = self.root / 'reports'
             if self.output_root == reports or not self.output_root.is_relative_to(reports):
                 raise ValueError('Experiment output must be a dedicated directory below runtime reports')
         loaded = Path(__file__).resolve()
-        production = module_path(self.root/'repo', 'agent').resolve()
-        if loaded != production:
+        repo=self.root/'repo'
+        if experiment_repo is not None:
+            repo=Path(experiment_repo).resolve(strict=True)
+            reports=self.root/'reports'
+            if (self.output_root is None or repo==reports or not repo.is_relative_to(reports)
+                    or Path(native).resolve().is_relative_to(self.root/'native-bin')
+                    or any(os.environ.get(k) for k in ('AIP_FORMAL_ATTEMPT_DIR','AIP_FORMAL_COLLECTION_PROJECT'))):
+                raise ValueError('Trial Python code is restricted to isolated reports and a non-production worker')
+        if loaded != module_path(repo, 'agent').resolve():
             raise ValueError('Collector must load its own isolated runtime')
         self.policy = HeadlessValuePolicy(checkpoint, value_rule=self.value_rule)
         self.model_sha = hashlib.sha256(Path(checkpoint).read_bytes()).hexdigest()
         # Every attempt keeps the adapter/build identity that actually produced it.
-        files = runtime_files(self.root, native)
+        files = runtime_files(self.root, native, repo=repo)
         self.runtime_hashes = {path.relative_to(self.root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                                for path in files}
         profile = self.root / "profile-baseline-manifest.json"
@@ -172,11 +183,12 @@ class HeadlessCollector:
     def combat_policy(self):
         return self.combat_search
 
-    def episode(self, role, seed, *, attempt_id=None):
+    def episode(self, role, seed, *, attempt_id=None, formal_staging=None):
         check_permits(self.root)  # Check before launching a Java process or requesting new_run.
         attempt_id = attempt_id or uuid.uuid4().hex
         if uuid.UUID(attempt_id).hex != attempt_id: raise ValueError('Expected a canonical attempt UUID')
-        reports = (self.output_root or self.root) / 'reports'; reports.mkdir(exist_ok=True)
+        output = formal_staging or self.output_root
+        reports = (output or self.root) / 'reports'; reports.mkdir(exist_ok=True)
         attempt_path = reports / f'attempt-{attempt_id}.json'
         if attempt_path.exists(): raise ValueError('Attempt UUID already exists')
         attempt = {'schema': 'headless-attempt-v1', 'attempt_id': attempt_id, 'role': role,
@@ -187,17 +199,18 @@ class HeadlessCollector:
         resources = {"peak_rss_bytes": 0, "peak_pss_bytes": 0, "sampled_cpu_seconds": 0.0, "started_unix":time.time()}
         try:
             self.policy.begin_episode()
-            engine = Worker(self.launcher); cpp = Worker(self.native)
+            engine = Worker(self.launcher); cpp = Worker(self.native, packed_keys=self.packed_state_keys)
             context['stage'] = 'boot'
             boot = require(engine.execute({"operation": "state"}, 15000))
             context.update(stage='new_run', boot=boot)
             current = require(engine.execute({"operation": "new_run", "expected_state_token": boot["state_token"],
                 "seed": seed, "character": role, "ascension": self.ascension}, 15000))
-            writer = EpisodeWriter(self.root, role=role, seed=seed, output_root=self.output_root, policy={"combat": self.combat_policy, "combat_search_settings": self.runtime_search, "segment_length":self.segment_length, "dedup_mode":"default", "tactical_ordering":self.tactical_ordering, "noncombat": "format12-value+existing-router", "value_rule": self.value_rule.value, "model_sha256": self.model_sha, "ascension": self.ascension, "runtime_sha256": self.runtime_hashes, "profile_manifest_sha256": self.profile_sha, "attempt_id": attempt_id})
+            writer = EpisodeWriter(self.root, role=role, seed=seed, output_root=output, policy={"combat": self.combat_policy, "combat_search_settings": self.runtime_search, "segment_length":self.segment_length, "dedup_mode":"default", "tactical_ordering":self.tactical_ordering, "noncombat": "format12-value+existing-router", "value_rule": self.value_rule.value, "model_sha256": self.model_sha, "ascension": self.ascension, "runtime_sha256": self.runtime_hashes, "profile_manifest_sha256": self.profile_sha, "attempt_id": attempt_id})
             run = writer.episode_id; writer.observation(current)
             combat = HeadlessCombatBridge(); menus = IroncladInteractionBridge(characters=ROLES); seen = {}; opened_boss_chests=set()
             suffix = []
             fingerprint = {}
+            previous = None
             for step in range(self.max_actions):
                 check_permits(self.root)
                 if step % 5 == 0:
@@ -266,11 +279,17 @@ class HeadlessCollector:
                         return proof
                     observed = menus.observe_outcome(after["state"], run_id=run, sequence=after["sequence"],
                         combat=combat,import_snapshot=import_outcome)
-                    effect = verify_effect(plan, observed).status
+                    effect = verify_distilled_foreign_reward(previous,current,after,method,args,run_id=run,worker=cpp)
+                    if effect is None:
+                        verification = verify_effect(plan, observed)
+                        effect = verification.status
+                        context["verification_reason"] = verification.reason
+                    elif effect != "APPLIED":
+                        context.update(verification_reason="distilled_foreign_reward", previous=previous)
                 context.update(method=method, args=args, effect=effect)
                 if effect != "APPLIED": raise ValueError("Unverified action effect: " + effect)
                 writer.transition(before_sequence=current["sequence"], after_sequence=after["sequence"], method=method, args=args, effect=effect, policy=policy)
-                writer.observation(after); current = after
+                writer.observation(after); previous,current = current,after
                 if step % 25 == 0: print(json.dumps({"role": role, "step": step, "floor": raw["floor"], "phase": raw["phase"]}), flush=True)
             raise ValueError("Episode action budget reached")
         except Exception as error:
@@ -314,7 +333,23 @@ def main(argv=None):
     p.add_argument("--rounds", type=int, default=1, help="Number of seed blocks across the selected roles")
     p.add_argument("--budgets-file", type=Path, help="Frozen MONSTER, ELITE, BOSS budgets shared by both arms")
     p.add_argument("--roles", nargs="+", choices=ROLES, default=list(ROLES))
+    p.add_argument("--formal-collection-id", help="Archive validated terminals for this official current-collector batch")
     a = p.parse_args(argv)
+    archive = None
+    if a.formal_collection_id is not None:
+        from .terminal_archive import LAUNCHER_PROJECT_ENV, TerminalArchive
+        project = os.environ.get(LAUNCHER_PROJECT_ENV)
+        if not project:
+            p.error("--formal-collection-id requires run-current-collector.sh")
+        try:
+            archive = TerminalArchive(project, a.root, a.formal_collection_id)
+            for actual, relative in ((a.launcher, 'tools/start-session.sh'),
+                                     (a.native, 'native-bin/battle-engine-worker'),
+                                     (a.checkpoint, 'value-format12.pth')):
+                if Path(actual).resolve(strict=True) != (archive.runtime / relative).resolve(strict=True):
+                    raise ValueError('Formal collection requires the current launcher, worker and checkpoint')
+        except (OSError, ValueError) as error:
+            p.error(str(error))
     signal.signal(signal.SIGTERM, request_stop); signal.signal(signal.SIGINT, request_stop)
     agent = HeadlessCollector(a.root, a.launcher, a.native, a.checkpoint, max_actions=a.max_actions,
                               ascension=a.ascension, combat_search=a.combat_search, segment_length=a.segment_length, tactical_ordering=a.tactical_ordering,
@@ -334,14 +369,34 @@ def main(argv=None):
     results = []; started = time.time(); batch_id = str(time.time_ns())
     for n, role in enumerate(a.roles*a.rounds):
         if _STOP_REQUESTED: break
-        result = agent.episode(role, a.seed+n); results.append(result)
+        if archive is None:
+            result = agent.episode(role, a.seed+n)
+        else:
+            with archive.attempt() as staging:
+                result = agent.episode(role, a.seed+n, formal_staging=staging)
+                if result['status'] == 'complete':
+                    try:
+                        result['terminal_archive'] = archive.publish(result, staging)
+                    except (OSError, ValueError) as error:
+                        result['terminal_archive'] = {'status': 'error', 'error': str(error)}
+                        try:
+                            result['terminal_archive']['recovery_run'] = archive.preserve_run(result, staging)
+                        except (OSError, ValueError) as recovery_error:
+                            result['terminal_archive']['recovery_error'] = str(recovery_error)
+                for key in ('path', 'unvalidated_episode_path', 'diagnostic'):
+                    result.pop(key, None)
+        results.append(result)
         print(json.dumps({k: result[k] for k in ("role", "status", "transitions", "last_floor")}), flush=True)
-        summary = json.dumps({"batch_id": batch_id, "started_unix": started, "ended_unix": time.time(),
+        summary = {"batch_id": batch_id, "started_unix": started, "ended_unix": time.time(),
                               "runtime_id":a.runtime_id,"model_sha256":agent.model_sha,"budget_id":budget_id,"expected_attempts":len(a.roles)*a.rounds,"native_build":agent.runtime_hashes[Path(a.native).resolve().relative_to(agent.root).as_posix()],
                               "combat_policy":a.combat_search,"segment_length":a.segment_length,"dedup_mode":"default","tactical_ordering":a.tactical_ordering,
-                              "value_rule":agent.value_rule.value,"results": results}, indent=2)
+                              "value_rule":agent.value_rule.value,"results": results}
+        if archive is not None:
+            summary['formal_collection_id'] = a.formal_collection_id
+        summary = json.dumps(summary, indent=2)
         (a.root / f"reports/collection-batch-{batch_id}.json").write_text(summary, encoding="utf-8")
         (a.root / "reports/collection-summary.json").write_text(summary, encoding="utf-8")
+        if result.get('terminal_archive', {}).get('status') == 'error': return 1
     return 130 if _STOP_REQUESTED else 0 if len(results) == len(a.roles)*a.rounds and all(r["status"] == "complete" for r in results) else 1
 
 

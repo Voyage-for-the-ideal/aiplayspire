@@ -10,6 +10,7 @@ import re
 from uuid import UUID
 
 from battle_engine.state import projection, context
+from battle_engine.state_keys import has_state_key, matching_state_keys
 from .state import HeadlessStateMapper, HeadlessContractError, _int, _text
 from ..models import GameAction, GameState
 
@@ -178,6 +179,59 @@ def _liquid_evidence(snapshot):
     return {'schema':'headless-liquid-selection-v1','options':ids,'selected':chosen,'count':count,'new_cost':0}
 
 
+def _skill_autoplay(s, screen, pending, *, hand=False, random_autoplay=False):
+    """Prove that each same-UUID replay is a copy, not a second physical card."""
+    p = s['player_state']
+    physical = [c for pile in _BATTLE_PILES for c in p[pile]]
+    if hand:
+        physical += screen['selected_cards'] + screen['current_action_state']['state']['hidden']
+    seen = {c['uuid'] for c in physical}
+    if len(seen) != len(physical):
+        raise HeadlessContractError('Duplicate skill selection pile UUID')
+
+    def same_card(a, b):
+        return all(a.get(key) == b.get(key) for key in ('uuid', 'card_id', 'times_upgraded', 'cost', 'misc'))
+
+    original = next((c for c in physical if c['uuid'] == pending['uuid']), None)
+    purge = pending.get('purge_on_use', False)
+    if (original is not None and (not purge or original.get('purge_on_use') or not same_card(original, pending))
+            or original is None and purge and not random_autoplay):
+        raise HeadlessContractError('Invalid skill selection replay original')
+    seen.add(pending['uuid'])
+    cards = screen['card_queue_state']
+    if not isinstance(cards, list) or len(cards) > (12 if random_autoplay else 5):
+        raise HeadlessContractError('Invalid skill selection autoplay length')
+    if not isinstance(p['limbo'], list):
+        raise HeadlessContractError('Invalid skill selection limbo')
+    limbo = list(p['limbo'])
+    if purge and original is not None and pending in limbo:
+        limbo.remove(pending)
+    bound = []
+    for row in cards:
+        c = row['card']
+        replay, target = row['ignore_energy_total'], row['monster_index']
+        if (type(replay) is not bool or row['autoplay_card'] is not True
+                or c['dont_trigger_on_use_card'] is not False):
+            raise HeadlessContractError('Invalid skill selection autoplay item')
+        if replay:
+            if (purge and original is None or c['purge_on_use'] is not True
+                    or row['random_target'] is not False or type(target) is not int or target != -1
+                    or not same_card(c, pending) or c['cost_for_turn'] != pending['cost_for_turn'] or c not in limbo):
+                raise HeadlessContractError('Invalid same-instance skill replay')
+            limbo.remove(c)
+        else:
+            if (c['uuid'] in seen or row['random_target'] is not random_autoplay
+                    or (target is not None or not (c['purge_on_use'] or c['exhaust']) if random_autoplay else
+                        c['purge_on_use'] or type(target) is not int or not 0 <= target < len(s['cur_map_node_state']['monster_data']))):
+                raise HeadlessContractError('Invalid skill selection autoplay target/identity')
+            seen.add(c['uuid'])
+        bound.append((c, replay, target, _int(row['energy_on_use'], 'Skill autoplay energy', 0)))
+    if limbo or (any(power['power_id'] == 'DuplicationPower' and power['amount'] == 0 for power in p['creature']['powers'])
+                 and not any(replay for _, replay, _, _ in bound)):
+        raise HeadlessContractError('Skill replay does not match limbo or spent copy power')
+    return bound
+
+
 def _fetch_evidence(s):
     p=s['player_state'];v=s['grid_card_select_screen_state']
     a=v['current_action_state']['state'];source=a.get('source_card');seek=source=='Seek';omni=source=='Omniscience'
@@ -196,32 +250,19 @@ def _fetch_evidence(s):
         raise HeadlessContractError('Invalid fetch source pile or selected UUID')
     q=v['action_queue'];intrinsic=seek or omni or c['times_upgraded']==0
     exhaust=intrinsic or any(row['power_id']=='Corruption' for row in p['creature']['powers'])
-    autoplay=v['card_queue_state'];purge=c.get('purge_on_use',False)
-    active={x['uuid'] for k in _BATTLE_PILES for x in p[k]}
-    if (not isinstance(autoplay,list) or len(autoplay)>(12 if omni else 5) or not omni and purge
-            or p['limbo'] or q!=_skill_selection_queue(p,c,exhaust) or c.get('_private',{})!={}
-            or c['exhaust'] is not intrinsic or c.get('dont_trigger_on_use_card') or c['uuid'] in active):
+    purge=c.get('purge_on_use',False)
+    if (q!=_skill_selection_queue(p,c,exhaust) or c.get('_private',{})!={}
+            or c['exhaust'] is not intrinsic or c.get('dont_trigger_on_use_card')):
         raise HeadlessContractError('Invalid fetch cleanup or pending UUID')
     def view(card):
         return {'uuid':card['uuid'],'id':card['card_id'],'upgrades':card['times_upgraded'],'cost':card['cost'],
                 'turn_cost':card['cost_for_turn'],'free':card['free_to_play_once'],'retain':card['retain'],'exhaust':card['exhaust']}
     pending=dict(view(c),exhaust=exhaust)
     if purge:pending['purge']=True
-    seen=active|{c['uuid']}
     queued=[]
-    for row in autoplay:
-        next_card=row['card']
-        target=row['monster_index']
-        if (row.get('autoplay_card') is not True or row.get('ignore_energy_total') is not False
-                or row.get('random_target') is not omni
-                or (target is not None if omni else type(target) is not int or not 0<=target<len(s['cur_map_node_state']['monster_data']))
-                or next_card['dont_trigger_on_use_card'] is not False or next_card['uuid'] in seen
-                or (not (next_card['exhaust'] or next_card['purge_on_use']) if omni else next_card['purge_on_use'])):
-            raise HeadlessContractError('Invalid fetch autoplay queue')
-        seen.add(next_card['uuid'])
-        pending_row=dict(view(next_card),purge=next_card['purge_on_use'],
-                         energy=_int(row['energy_on_use'],'Fetch queue energy',0))
-        if not omni:pending_row['target']=target
+    for next_card,replay,target,energy in _skill_autoplay(s,v,c,random_autoplay=omni):
+        pending_row=dict(view(next_card),purge=next_card['purge_on_use'],energy=energy)
+        if replay or not omni:pending_row['target']=target
         queued.append(pending_row)
     evidence={'schema':'headless-fetch-grid-v1','source':source,'options':ids,'selected':selected,'count':n,
               'pending_card':pending}
@@ -250,6 +291,8 @@ def _skill_selection_queue(player, card, exhaust=False):
             append('SelectionAfterImageActionState',amount=_int(power['amount'],'After Image block',1))
         elif power_id=='Panache' and power['amount']==5:
             append('SelectionPanacheActionState',amount=_int(power['_private']['PanachePower.damage'],'Panache damage',1))
+        elif power_id=='DuplicationPower' and power['amount']==0:
+            append('RemoveSpecificPowerActionState',ownerIndex=-1,powerId=power_id)
     for row in player['relics']:
         if row['relic_id']=='InkBottle' and row['counter']==0:
             append('SelectionDrawActionState',kind='ink_bottle',amount=1)
@@ -273,45 +316,72 @@ def _native_selection_evidence(snapshot):
     return _liquid_evidence(snapshot)
 
 
+def _from_havoc(snapshot, card):
+    played=snapshot.get('cards_played_this_combat',[])
+    return (isinstance(card,dict) and isinstance(played,list) and len(played)>=2
+            and all(isinstance(row,dict) for row in played[-2:])
+            and isinstance(played[-2].get('card_state'),dict)
+            and played[-2]['card_state'].get('card_id')=='Havoc'
+            and played[-1].get('card_state')==card)
+
+
 def _single_hand_evidence(s):
     h=s['hand_select_screen_state'];a=h['current_action_state']['state'];p=s['player_state']
     c=p['card_in_use'];source=a['source'];up=c['times_upgraded'];copies=a['copies']
     forethought=source=='Forethought';any_number=forethought and up==1
-    exhaust=c['exhaust'] or any(power['power_id']=='Corruption' for power in p['creature']['powers'])
+    variant=a.get('variant')
+    havoc_dual=variant=='havoc_dual_wield'
+    havoc_single=variant=='havoc_single_hand'
+    havoc=havoc_dual or havoc_single
+    purge=c.get('purge_on_use',False)
+    powers=p['creature']['powers']
+    exhaust=c['exhaust'] or any(power['power_id']=='Corruption' for power in powers) or havoc
     count=99 if any_number else 1
-    if (set(a)!={'source','copies','owner_index','hidden'} or source not in ('Armaments','True Grit','Dual Wield','Burning Pact','Forethought','Night Terror','Recycle') or c['card_id']!=source or up not in (0,1)
-            or up and source=='Armaments' or not up and source=='True Grit' or a['owner_index']!=-1
-            or copies!=(3 if source=='Night Terror' else 1+up if source=='Dual Wield' else 1) or h['num_cards_to_select']!=count
-            or any(h.get(k) is not False for k in ('were_cards_retrieved','up_to'))
-            or h.get('any_number') is not any_number or h.get('can_pick_zero') is not any_number
-            or c.get('purge_on_use') or c.get('dont_trigger_on_use_card') or c.get('_private') or p['limbo']
-            or h['action_queue']!=_skill_selection_queue(p,c,exhaust)):
-        raise HeadlessContractError('Invalid single-hand source, controls or cleanup')
+    def fail(tag):
+        raise HeadlessContractError('Invalid single-hand source, controls or cleanup: '+tag+
+                                    ' source='+str(source)+' variant='+str(variant))
+    if (set(a)!={'source','copies','owner_index','hidden'}|({'variant'} if variant else set())
+            or variant not in (None,'havoc_dual_wield','havoc_single_hand','echo_recycle_queue','echo_recycle_copy')):
+        fail('variant_fields')
+    if havoc_dual and (source!='Dual Wield' or purge):
+        fail('havoc_owner')
+    if havoc_single and purge:
+        fail('havoc_owner')
+    if havoc and (p.get('limbo')!=[] or not _from_havoc(s,c)):
+        fail('havoc_history')
+    if source not in ('Armaments','True Grit','Dual Wield','Burning Pact','Forethought','Night Terror','Recycle') or c['card_id']!=source or up not in (0,1):
+        fail('source_upgrade')
+    if up and source=='Armaments' or not up and source=='True Grit' or a['owner_index']!=-1:
+        fail('upgrade_owner')
+    if copies!=(3 if source=='Night Terror' else 1+up if source=='Dual Wield' else 1) or h['num_cards_to_select']!=count:
+        fail('copies_count')
+    if any(h.get(k) is not False for k in ('were_cards_retrieved','up_to')):
+        fail('controls')
+    if h.get('any_number') is not any_number or h.get('can_pick_zero') is not any_number:
+        fail('any_number')
+    if c.get('dont_trigger_on_use_card') or c.get('_private'):
+        fail('card_flags')
+    if h['action_queue']!=_skill_selection_queue(p,c,exhaust):
+        fail('action_queue')
     hidden=[x['uuid'] for x in a['hidden']];selected=[x['uuid'] for x in h['selected_cards']];remaining=[x['uuid'] for x in p['hand']]
-    ids=hidden+selected+remaining+[c['uuid']]+[x['uuid'] for pile in ('draw_pile','discard_pile','exhaust_pile') for x in p[pile]]
-    autoplay=h['card_queue_state']
-    if not isinstance(autoplay,list) or len(autoplay)>5:
-        raise HeadlessContractError('Invalid single-hand autoplay queue')
+    autoplay=_skill_autoplay(s,h,c,hand=True)
+    if (havoc and autoplay or variant=='echo_recycle_copy' and (not purge or autoplay)
+            or variant=='echo_recycle_queue' and (purge or not any(replay for _,replay,_,_ in autoplay))):
+        raise HeadlessContractError('Invalid recorded single-hand autoplay variant')
     queued=[]
-    for item in autoplay:
-        card=item['card']
-        if (item['autoplay_card'] is not True or item['ignore_energy_total'] is not False or item['random_target'] is not False
-                or card['purge_on_use'] is not False or card['dont_trigger_on_use_card'] is not False):
-            raise HeadlessContractError('Invalid single-hand autoplay item')
-        target=_int(item['monster_index'],'single-hand autoplay target',0)
-        if target>=len(s['cur_map_node_state']['monster_data']):
-            raise HeadlessContractError('Invalid single-hand autoplay target')
-        ids.append(card['uuid'])
+    for card,replay,target,energy in autoplay:
         queued.append({'uuid':card['uuid'],'id':card['card_id'],'upgrades':card['times_upgraded'],'cost':card['cost'],
                        'turn_cost':card['cost_for_turn'],'free':card['free_to_play_once'],'retain':card['retain'],
-                       'target':target,'energy':_int(item['energy_on_use'],'single-hand autoplay energy',0)})
-    if (len(set(ids))!=len(ids) or len(selected)>(10 if any_number else 1)
+                       'target':target,'energy':energy,
+                       **({'purge':True} if replay else {})})
+    if (len(selected)>(10 if any_number else 1)
             or len(selected)+len(remaining)<(1 if any_number else 2)
-            or source in ('True Grit','Burning Pact','Forethought','Night Terror','Recycle') and hidden or forethought and autoplay):
+            or source in ('True Grit','Burning Pact','Forethought','Night Terror','Recycle') and hidden):
         raise HeadlessContractError('Invalid single-hand UUID lineage')
     return {'schema':'headless-single-hand-v1','remaining':remaining,'hidden':hidden,'selected':selected,'copies':copies,
             'pending_card':{'uuid':c['uuid'],'id':source,'upgrades':up,'cost':c['cost'],'turn_cost':c['cost_for_turn'],
-                            'free':c['free_to_play_once'],'retain':c['retain'],'exhaust':exhaust},
+                            'free':c['free_to_play_once'],'retain':c['retain'],'exhaust':exhaust,
+                            **({'purge':True} if purge else {})},
             **({'autoplay_queue':queued} if queued else {}),
             **({'count':count,'any_number':any_number} if forethought else {})}
 
@@ -335,12 +405,13 @@ def _headbutt_evidence(snapshot):
         _int(sharp['amount'],'Sharp Hide damage',1);expected.add('sharp')
     powers={pw['power_id']:pw['amount'] for pw in p['creature']['powers']}
     if copies:
-        power=next((v for v in p['creature']['powers'] if v['power_id']=='Double Tap'),None)
+        power=next((v for v in p['creature']['powers'] if v['power_id'] in ('Double Tap','DuplicationPower')),None)
         if len(copies)!=1 or power is None or type(power.get('amount')) is not int or power['amount']<0:
             raise HeadlessContractError('Invalid pending Headbutt replay order or Double Tap owner')
         if power['amount']==0:
-            expected.add('remove:Double Tap')
+            expected.add('remove:'+power['power_id'])
     if powers.get('Pen Nib')==1:expected.add('remove:Pen Nib')
+    if powers.get('Vigor') is not None:expected.add('remove:Vigor')
     rage=powers.get('Rage',0)
     if rage:_int(rage,'Rage block',1);expected.add('rage')
     panache=next((pw for pw in p['creature']['powers'] if pw['power_id']=='Panache' and pw['amount']==5),None)
@@ -382,16 +453,38 @@ def _headbutt_evidence(snapshot):
         seen.add(key);index+=1
     if seen!=expected:raise HeadlessContractError('Invalid pending Headbutt followup set')
     queue=queue[index:]
-    if not isinstance(queue,list) or len(queue) not in (1,2) or queue[0].get('state_class')!='savestate.actions.UseCardActionState':
+    if not queue or queue[0].get('state_class')!='savestate.actions.UseCardActionState':
         raise HeadlessContractError('Unexpected Headbutt executable continuation')
     data=queue[0].get('state',{});card=p.get('card_in_use')
+    variant=data.get('variant')
+    havoc=(variant=='havoc_headbutt' and _from_havoc(snapshot,card) and not card.get('purge_on_use')
+           and not copies and not limbo)
     if (not isinstance(card,dict) or card.get('card_id')!='Headbutt' or data.get('card')!=card
-            or data.get('exhaustCard') is not False or data.get('returnToHand') is not False or data.get('reboundCard') is not False
+            or variant not in (None,'havoc_headbutt') or variant=='havoc_headbutt' and not havoc
+            or data.get('exhaustCard') is not havoc or data.get('returnToHand') is not False or data.get('reboundCard') is not False
             or card.get('exhaust') is not False or type(card.get('purge_on_use')) is not bool
             or card.get('dont_trigger_on_use_card') is not False or card.get('_private',{})!={}):
         raise HeadlessContractError('Invalid Headbutt cleanup card')
     target=_int(data.get('targetIndex'),'Headbutt source target',0)
     if target>=len(snapshot['cur_map_node_state']['monster_data']):raise HeadlessContractError('Invalid Headbutt cleanup target')
+    creature=snapshot['cur_map_node_state']['monster_data'][target]['creature']
+    stasis=next((power for power in creature['powers'] if power['power_id']=='Stasis'),None)
+    stasis_owner=(creature['id']=='BronzeOrb' and creature['current_health']==0 and creature['is_dying'] is True
+                  and creature['half_dead'] is False and stasis is not None)
+    stasis_queued=(len(queue)>1 and queue[1].get('state_class')=='savestate.actions.HeadbuttStasisReturnActionState')
+    if stasis_owner!=stasis_queued:raise HeadlessContractError('Invalid Headbutt Stasis owner')
+    if stasis_queued:
+        state=queue[1].get('state',{}); returned=stasis.get('card')
+        if (not isinstance(returned,dict) or not isinstance(returned.get('uuid'),str) or not returned['uuid']
+                or stasis.get('amount')!=-1 or type(state.get('owner_index')) is not int
+                or state!={'owner_index':target,'to_discard':len(p['hand'])==10,'card':returned}
+                or type(state.get('to_discard')) is not bool or returned['uuid']==card['uuid']
+                or any(c['uuid']==returned['uuid'] for pile in ('hand','draw_pile','discard_pile','exhaust_pile','limbo') for c in p[pile])):
+            raise HeadlessContractError('Invalid pending Headbutt Stasis card')
+        queue=[queue[0],*queue[2:]]
+        if len(queue)==2 and queue[1].get('state',{}).get('kind')!='gremlin_horn':
+            raise HeadlessContractError('Unexpected action after Headbutt Stasis return')
+    if len(queue)>2:raise HeadlessContractError('Unexpected Headbutt executable continuation')
     if copies:
         item=copies[0];copy=item.get('card',{})
         if (card['purge_on_use'] or copy.get('purge_on_use') is not True or copy.get('dont_trigger_on_use_card') is not False
@@ -418,6 +511,11 @@ def _headbutt_evidence(snapshot):
                     or facts.get('kind')=='darkling_repeat_regrow' and m['creature']['id']=='Darkling'
                     and m['creature']['current_health']<=0 and m['creature'].get('half_dead') is True
                     and m.get('next_move')==4 and m.get('intent_name')=='UNKNOWN'
+                    or facts.get('kind')=='darkling_gremlin_horn_then_regrow' and 'Gremlin Horn' in relics
+                    and not copies and not card['purge_on_use'] and creature['id']=='Darkling'
+                    and creature['current_health']==0 and creature.get('half_dead') is True
+                    and m.get('next_move')==4 and m.get('intent_name')=='UNKNOWN'
+                    and any(row['creature']['current_health']>0 for row in snapshot['cur_map_node_state']['monster_data'])
                     or facts.get('kind')=='curl_up' and creature['id'] in ('FuzzyLouseDefensive','FuzzyLouseNormal')
                     and creature['current_health']>0 and powers.get('Curl Up',0)>0
                     and any(pw['power_id']=='Curl Up' and pw.get('_private',{}).get('CurlUpPower.triggered') is True
@@ -910,7 +1008,10 @@ class HeadlessCombatBridge:
                     raise HeadlessContractError('Fetch option attributes do not match the source cards')
                 if [(c['uuid'],c['card_id'],c['times_upgraded'],c['cost'],c['cost_for_turn']) for c in snapshot['grid_card_select_screen_state']['selected_cards']]!=[(c.uuid,c.id,c.upgrades,c.cost,c.cost_for_turn) for c in state.grid_selected_cards]:
                     raise HeadlessContractError('Liquid Memories selected card attributes mismatch')
-            if (p["card_in_use"] is not None and not headbutt and not fetch and not single) or (p["limbo"] and not headbutt) or p["is_ending_turn"] is not False or snapshot["end_turn_queued"] is not False:
+            # Supported selectors have already checked the in-flight copy
+            # identities, including physical originals sharing the UUID.
+            if ((p["card_in_use"] is not None or p["limbo"]) and not (headbutt or fetch or single)
+                    or p["is_ending_turn"] is not False or snapshot["end_turn_queued"] is not False):
                 raise HeadlessContractError("In-flight combat state")
             for pile, observed in (("master_deck", state.deck), ("hand", state.hand), ("draw_pile", state.draw_pile), ("discard_pile", state.discard_pile), ("exhaust_pile", state.exhaust_pile)):
                 rows = p[pile]
@@ -991,6 +1092,8 @@ class HeadlessCombatBridge:
             raise HeadlessContractError("Search response refers to another snapshot")
         for key in ("expected_after", "expected_screen", "expected_native_key", "expected_exact_rng", "unmodelled_rng"):
             if key not in response: raise HeadlessContractError("Missing prediction evidence: " + key)
+        if not has_state_key(response, "expected_native_key", nullable=True):
+            raise HeadlessContractError("Invalid native prediction key")
         if response["expected_native_key"] is None and response.get("terminal_prediction") not in ("victory", "defeat") and response.get("expected_screen") not in ("GRID", "HAND_SELECT", "CARD_REWARD"):
             raise HeadlessContractError("Native boundary requires a dedicated continuation contract")
         if is_native_combat_selection(raw) or response.get('expected_selection') is not None or _liquid_potion(frame.snapshot,command):
@@ -1002,8 +1105,7 @@ class HeadlessCombatBridge:
                         or _omniscience_meditate_source(raw,command,response) is not None)
             if response.get('expected_screen') in ('HAND_SELECT','GRID') and not opens_menu and not isinstance(response.get('expected_selection'),dict):
                 raise HeadlessContractError('Native selection prediction needs selection evidence')
-            guard=response.get('expected_selection_native_key')
-            if response.get('expected_screen') in ('HAND_SELECT','GRID') and not opens_menu and (not isinstance(guard,list) or not guard):
+            if response.get('expected_screen') in ('HAND_SELECT','GRID') and not opens_menu and not has_state_key(response,'expected_selection_native_key'):
                 raise HeadlessContractError('Native selection prediction needs full native guard key')
         prediction = copy.deepcopy(response)
         prediction["source_private_invariants"] = _private_invariants(frame.snapshot)
@@ -1021,12 +1123,11 @@ def validate_selection_import(frame, fingerprint):
         raise HeadlessContractError('Expected a native combat selection after-frame')
     validate_rng(s);_private_invariants(s)
     if not isinstance(fingerprint,dict):raise HeadlessContractError('Missing native selection import evidence')
-    guard=fingerprint.get('selection_native_key')
     if (fingerprint.get('supported') is not True or fingerprint.get('rng_restore_mode')!='exact_state'
             or fingerprint.get('projection')!=projection(s)
             or fingerprint.get('selection')!=_native_selection_evidence(s)
             or fingerprint.get('exact_rng')!={k:s['_headless_rng']['streams'][k] for k in MODELLED}
-            or not isinstance(guard,list) or not guard
+            or not has_state_key(fingerprint,'selection_native_key')
             or 'native_key' not in fingerprint or fingerprint['native_key'] is not None):
         raise HeadlessContractError('Native selection after-frame import evidence mismatch')
 
@@ -1091,6 +1192,28 @@ def _normal_card_lineage(before, after, expected):
             if uid in seen or (uid in source if want is None else uid!=want): return False
             seen.add(uid)
     return True
+
+
+def _identical_dazed_exhaust_lineage(before, after, expected, command):
+    """Bind the same Ethereal instances when identical Dazed exhausts commute."""
+    if command.get('type')!='END' or not isinstance(expected,dict):return False
+    old,new=before['player_state'],after['player_state']
+    prefix=len(old['exhaust_pile'])
+    observed=new['exhaust_pile']
+    planned=expected.get('exhaust_pile',[])
+    if len(observed)!=len(planned) or len(observed)-prefix<2:return False
+    if [c['uuid'] for c in observed[:prefix]]!=[c['uuid'] for c in old['exhaust_pile']]:return False
+    if any(r['relic_id'] in ('Dead Branch',"Charon's Ashes") for r in old['relics']):return False
+    if any(p['power_id']=='Dark Embrace' for p in old['creature']['powers']):return False
+    before_hand={c['uuid']:c for c in old['hand']}
+    tail=[c['uuid'] for c in observed[prefix:]]
+    predicted_tail=planned[prefix:]
+    if any(not isinstance(u,str) for u in predicted_tail) or sorted(tail)!=sorted(predicted_tail) or len(set(tail))!=len(tail):return False
+    fields=('card_id','times_upgraded','cost','cost_for_turn','misc','is_ethereal','free_to_play_once','retain')
+    dazed=('Dazed',0,-2,-2,0,True,False,False)
+    if any(tuple(c.get(k) for k in fields)!=dazed or tuple(before_hand.get(c['uuid'],{}).get(k) for k in fields)!=dazed
+           for c in observed[prefix:]):return False
+    return _normal_card_lineage(before,after,{**expected,'exhaust_pile':planned[:prefix]+tail})
 
 
 def _omniscience_scry_source(raw, command, predicted):
@@ -1250,11 +1373,14 @@ def _menu_picker_match(plan, raw, predicted):
     target=predicted['expected_menu_picker']; view=raw.get('cardSelection',{})
     controls=raw.get('interaction',{}).get('selection',{})
     discard=(target['kind'],target['purpose'])==('hand','discard')
-    uses_confirm=not discard
+    exhume=(target['kind'],target['purpose'])==('grid','retrieve_exhaust')
+    setup=(target['kind'],target['purpose'],target.get('source_action'))==('hand','topdeck','SetupAction')
+    uses_confirm=not (discard or exhume or setup)
     if (any(controls.get(k)!=target[k] for k in ('kind','purpose','count'))
             or controls.get('locked') is not False or controls.get('can_confirm') is not uses_confirm
             or controls.get('can_pick_zero') is not uses_confirm or controls.get('any_number') is not uses_confirm
-            or discard and controls.get('auto_confirm') is not True
+            or (discard or exhume or setup) and controls.get('auto_confirm') is not True
+            or setup and controls.get('source_action')!='SetupAction'
             or view.get('kind')!=target['kind'] or view.get('selected')!=[]):return False
     p=raw['player'];forecast=predicted['expected_after']
     if (raw['combat_receipt']['turn']!=forecast['turn']
@@ -1271,7 +1397,10 @@ def _menu_picker_match(plan, raw, predicted):
         if [(c['id'],c['timesUpgraded'],c['cost'],c['costForTurn']) for c in actual]!=[
               (c['id'],c['upgrades'],c['cost'],c['turn_cost']) for c in forecast[pile]]:return False
     expected=target['options'];options=view.get('options',[])
-    pile=cards['hand'] if target['kind']=='hand' else cards['draw_pile'][::-1][:len(expected)]
+    if exhume:
+        pile=[c for c in cards['exhaust_pile'] if c['id']!='Exhume']
+    else:
+        pile=cards['hand'] if target['kind']=='hand' else cards['draw_pile'][::-1][:len(expected)]
     return (len(expected)==len(options)==len(pile) and all(
         choice['uuid']==card['uuid'] and (choice['id'],choice['timesUpgraded'])==(spec['id'],spec['upgrades'])
         and (spec['uuid'] is None or spec['uuid']==choice['uuid'])
@@ -1295,6 +1424,52 @@ def _discovery_picker_match(plan, raw, predicted):
         (c['id'],c['upgrades'],c['cost'],c['turn_cost']) for c in forecast[pile]] for pile in _BATTLE_PILES)
 
 
+def verify_distilled_foreign_reward(origin, picker, landed, method, args, *, run_id, worker):
+    """Return None outside this path. Verify both linked receipts and simulate the pending potion queue."""
+    raw=picker['state']
+    controls=raw.get('interaction',{}).get('card_reward',{})
+    opened=raw.get('driver_receipt') or {}
+    if (method!='chooseRewardCard' or controls.get('source_action')!='ForeignInfluenceAction'
+            or opened.get('method')!='usePotion'):
+        return None
+    from .receipt import verify_driver
+    try:
+        if origin is None or len(args)!=1 or type(args[0]) is not int or args[0]<0:
+            return 'UNVERIFIED'
+        driver_args=opened['args']
+        if len(driver_args)!=2 or type(driver_args[0]) is not int or driver_args[0]<0 or driver_args[1]!=-1:
+            return 'UNVERIFIED'
+        # Sealed trajectory observation rows store the driver request ID in
+        # the receipt; live envelopes also carry a separate request ID.
+        def envelope(row):
+            return row if 'request_id' in row else dict(row,request_id=row['state']['driver_receipt']['request_id'])
+        verify_driver(origin,envelope(picker),'usePotion',driver_args)
+        verify_driver(picker,envelope(landed),method,args)
+        if (origin['state']['phase'],raw['phase'],landed['state']['phase'])!=('PLAYER_TURN','CARD_PICK','PLAYER_TURN'):
+            return 'UNVERIFIED'
+        bridge=HeadlessCombatBridge()
+        start=bridge.observe(origin['state'],run_id=run_id,sequence=origin['sequence'])
+        if start.snapshot['player_state']['potions'][driver_args[0]]['id']!='DistilledChaos':
+            return 'UNVERIFIED'
+        req=dict(operation='predict',snapshot=start.snapshot,timeout_ms=1000,reuse_path=False,
+                 command=dict(type='POTION',potion_index=driver_args[0],monster_index=-1))
+        opened_prediction=worker.execute(req,1000)
+        if not opened_prediction.get('expected_foreign_influence'):
+            return 'UNVERIFIED'
+        middle=bridge.observe(raw,run_id=run_id,sequence=picker['sequence'])
+        if verify_combat_effect(bridge.prepare(start,opened_prediction),middle,{})!='APPLIED':
+            return 'UNVERIFIED'
+        prediction=worker.execute(dict(req,foreign_reward_index=args[0]),1000)
+        end=bridge.observe(landed['state'],run_id=run_id,sequence=landed['sequence'])
+        offers={c['uuid'] for c in raw['cardRewardOptions']}
+        if offers & _known_combat_uuids(end.snapshot):
+            return 'UNVERIFIED'
+        fingerprint=worker.execute(dict(operation='fingerprint',snapshot=end.snapshot),1000)
+        return verify_combat_effect(bridge.prepare(start,prediction),end,fingerprint)
+    except (KeyError,IndexError,TypeError,ValueError,AttributeError):
+        return 'UNVERIFIED'
+
+
 def _scry_picker_match(plan, raw, predicted):
     """Bind a menu-routed native Scry boundary when no native snapshot is exported."""
     controls=raw.get('interaction',{}).get('selection',{});view=raw.get('cardSelection',{})
@@ -1308,8 +1483,9 @@ def _scry_picker_match(plan, raw, predicted):
             or any(p[key]!=forecast[k] for key,k in
                 (('hp','hp'),('maxHp','max_hp'),('block','block'),('energy','energy')))
             or [x['id'] for x in p['potions']]!=forecast['potions']):return False
-    if [(m['id'],m['hp'],m['maxHp'],m['block']) for m in raw['monsters'] if m['hp']>0]!=[
-            (m['id'],m['hp'],m['max_hp'],m['block']) for m in forecast['monsters'] if m['hp']>0]:return False
+    visible=predicted.get('expected_scry_monsters',forecast['monsters'])
+    if [(m['id'],m['hp'],m['maxHp'],m['block']) for m in raw['monsters'] if m['hp']>0 and not m.get('isEscaping',False)]!=[
+            (m['id'],m['hp'],m['max_hp'],m['block']) for m in visible if m['hp']>0]:return False
     names=dict(zip(_BATTLE_PILES,('hand','drawPile','discardPile','exhaustPile')))
     cards={k:p[v] for k,v in names.items()}
     if not _normal_card_lineage(plan.before.snapshot,{'player_state':cards},predicted.get('expected_card_uuids')):
@@ -1435,6 +1611,20 @@ def verify_combat_effect(plan, after, fingerprint):
                        and receipt.get('room_class')==previous['room_class'] and receipt.get('battle_over') is False)
             streams = receipt.get("rng", {}).get("streams", {})
             exact = {k: streams.get(k) for k in MODELLED}
+            if predicted.get('expected_foreign_influence') is not None:
+                reward=raw.get('interaction',{}).get('card_reward',{})
+                spec=predicted['expected_foreign_influence']
+                cards=raw.get('cardRewardOptions',[])
+                try:
+                    matched=(reward.get('source_action')=='ForeignInfluenceAction'
+                             and reward.get('free_for_turn') is spec['free_for_turn']
+                             and reward.get('discovery') is True and reward.get('skip') is True and reward.get('copies')==1
+                             and len(cards)==3 and len({c['uuid'] for c in cards})==3 and all(c['uuid'] for c in cards)
+                             and [{'id':c['id'],'upgrades':c['timesUpgraded'],'turn_cost':c['costForTurn']} for c in cards]==spec['offers']
+                             and _discovery_picker_match(plan,raw,predicted))
+                except (KeyError,TypeError,ValueError):matched=False
+                extras={k:streams.get(k) for k in STREAMS if k not in MODELLED}
+                return 'APPLIED' if cause and matched and exact==predicted['expected_exact_rng'] and extras==predicted['unmodelled_rng'] else 'UNVERIFIED'
             if predicted.get('expected_menu_picker') is not None:
                 extras={k:streams.get(k) for k in STREAMS if k not in MODELLED}
                 try:matched=_menu_picker_match(plan,raw,predicted)
@@ -1491,16 +1681,15 @@ def verify_combat_effect(plan, after, fingerprint):
         return "UNVERIFIED"
     s = after.snapshot
     if not gambler and not _normal_card_lineage(plan.before.snapshot, s, predicted.get('expected_card_uuids')):
-        return 'UNVERIFIED'
+        if not _identical_dazed_exhaust_lineage(plan.before.snapshot,s,predicted.get('expected_card_uuids'),json.loads(plan.command_json)):
+            return 'UNVERIFIED'
     if gambler:
         try: actual_selection=_native_selection_evidence(s) if s['screen_name'] in ('HAND_SELECT','GRID') else None
         except (KeyError,TypeError,HeadlessContractError): return 'UNVERIFIED'
-        actual_guard=fingerprint.get('selection_native_key')
-        expected_guard=predicted.get('expected_selection_native_key')
         if (not _selection_lineage(plan.before.snapshot,s,predicted.get('expected_selection'),actual_selection)
                 or fingerprint.get('selection')!=actual_selection
-                or actual_selection is not None and (not isinstance(actual_guard,list) or not actual_guard
-                    or not isinstance(expected_guard,list) or not expected_guard or actual_guard!=expected_guard)
+                or actual_selection is not None and not matching_state_keys(
+                    predicted,'expected_selection_native_key',fingerprint,'selection_native_key')
                 or not _normal_card_lineage(plan.before.snapshot,s,predicted.get('expected_card_uuids'))):
             return 'UNVERIFIED'
     actual_rng = {k: s["_headless_rng"]["streams"][k] for k in MODELLED}
@@ -1509,7 +1698,7 @@ def verify_combat_effect(plan, after, fingerprint):
     matched = (fingerprint.get("supported") is True and fingerprint.get("rng_restore_mode") == "exact_state"
         and fingerprint.get("projection") == projection(s) == predicted["expected_after"]
         and fingerprint.get("exact_rng") == actual_rng == predicted["expected_exact_rng"]
-        and fingerprint.get("native_key") == predicted["expected_native_key"]
+        and matching_state_keys(predicted,"expected_native_key",fingerprint,"native_key",nullable=True)
         and extras == predicted["unmodelled_rng"] and _private_match(
             predicted["source_private_invariants"], s, json.loads(plan.command_json),bronze_birth=bronze_birth)
         and _stasis_uuids(s) == predicted.get("expected_stasis_uuids", {})

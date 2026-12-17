@@ -4,12 +4,14 @@ import json
 import math
 import struct
 from uuid import UUID
-from ..event_pools import chest_relic_pool
+from ..event_pools import CHEST_CURSE_POOL, chest_relic_pool
 from ..models import Card
 from .combat import HeadlessCombatBridge, validate_rng
 from .state import HeadlessContractError
 
 _MASK = (1 << 64) - 1
+# Direct ShowCardAndObtainEffect awards: only actual curse IDs can spend a ward.
+CURSE_IDS = frozenset(CHEST_CURSE_POOL) | {"AscendersBane", "CurseOfTheBell", "Necronomicurse", "Pride"}
 
 
 class Stream:
@@ -199,17 +201,22 @@ def _dead_search(left,right,a,b,streams):
     ids={r.id for r in left.relics}
     player=left.player
     potions=left.potions
+    deck_ok=left.deck==right.deck
     if reward=='RELIC':
         rng=Stream(streams['relic']);roll=rng.bounded(100);expected['relic']=rng.state()
         tier='COMMON' if roll<50 else 'UNCOMMON' if roll<83 else 'RARE'
         eligible=dict(chest_relic_pool(tier,left.character,ids))
         if (len(right.relics)!=len(left.relics)+1 or right.relics[:-1]!=left.relics
                 or right.relics[-1].id not in eligible or right.relics[-1].id in
-                {'Bottled Flame','Bottled Lightning','Bottled Tornado','Whetstone'}):return False
+                {'Bottled Flame','Bottled Lightning','Bottled Tornado'}):return False
         # A new exporter additionally binds the actual post-award metric. The
         # pooled reward is random; never assume its identity before execution.
         metric=b['interaction'].get('dead_search_receipt')
         if metric is not None and metric.get('relic_id')!=right.relics[-1].id:return False
+        if right.relics[-1].id in ('War Paint','Whetstone'):
+            misc=Stream(expected['misc'])
+            deck_ok=relic_upgrade_deck(left.deck,right.deck,right.relics[-1].id,misc)
+            expected['misc']=misc.state()
         if right.relics[-1].id=='Potion Belt':
             if (len(right.potions)!=len(left.potions)+2 or right.potions[:-2]!=left.potions
                     or not all(p.id=='Potion Slot' and p.is_empty for p in right.potions[-2:])):return False
@@ -227,7 +234,7 @@ def _dead_search(left,right,a,b,streams):
             player=player.model_copy(update={'gold':player.gold+30,'current_hp':min(player.max_hp,player.current_hp+heal)})
     metric=b['interaction'].get('dead_search_receipt')
     if metric is not None and (metric.get('count')!=searches+1 or metric.get('chance')!=chance+25):return False
-    return (expected==_streams(b) and left.deck==right.deck and potions==right.potions
+    return (expected==_streams(b) and deck_ok and potions==right.potions
             and right.player==player)
 
 
@@ -788,8 +795,9 @@ def _tiny_house(left,right,a,b):
     deck=copy.deepcopy(a['player']['masterDeck'])
     changed=_shuffle(misc.long(),[c for c in deck if c['canUpgrade']])[0]
     increases={'Strike_G':{'baseDamage':3},'Defend_G':{'baseBlock':3},'Survivor':{'baseBlock':3},
-               'Neutralize':{'baseDamage':1,'baseMagicNumber':1},
-               'Strike_R':{'baseDamage':3},'Defend_R':{'baseBlock':3},'Bash':{'baseDamage':2,'baseMagicNumber':1},
+               'Neutralize':{'baseDamage':1,'baseMagicNumber':1,'magicNumber':1},
+               'Strike_R':{'baseDamage':3},'Defend_R':{'baseBlock':3},
+               'Bash':{'baseDamage':2,'baseMagicNumber':1,'magicNumber':1},
                'Strike_B':{'baseDamage':3},'Defend_B':{'baseBlock':3},
                'Zap':{'cost':-1,'costForTurn':-1},'Dualcast':{'cost':-1,'costForTurn':-1},
                'Strike_P':{'baseDamage':3},'Defend_P':{'baseBlock':3},
@@ -1100,6 +1108,41 @@ def _event_fight(before,after,a,b,name):
         return False
     return (_event_opening_cards(left,right,b,deck,expected,toolbox,tongs_pending=tongs_pending)
             and right.relics==_opening_relic_counters(left))
+
+
+def _mushrooms_toolbox(before, after, a, b):
+    left, right = before.state, after.state
+    if (not _room_context(a,b,'Mushrooms') or (a['phase'],a['roomPhase'],b['phase'],b['roomPhase'])
+            != ('EVENT','EVENT','CARD_PICK','COMBAT') or left.keys != right.keys or left.deck != right.deck
+            or left.potions != right.potions or left.player.gold != right.player.gold
+            or left.player.max_hp != right.player.max_hp
+            or b['interaction']['card_reward']['source_action'] != 'ChooseOneColorless'):
+        return False
+    old,new=a['combat_receipt'],b['combat_receipt']
+    if (old['active_monsters'],new['turn'],new['active_monsters'],new['battle_over'],new['player_dead'],new['played_card_uuids'])!=(3,1,3,False,False,[]):
+        return False
+    expected=dict(_streams(a));misc=Stream(expected['misc']);ai=Stream(expected['ai']);shuffle=Stream(expected['shuffle'])
+    # Mushrooms constructs its three monsters before showing the dialog, but
+    # the public combat roster is not exported until the fight starts.
+    hp=Stream(expected['monster_hp'])
+    if hp.counter!=3:return False
+    for _ in range(3):hp.rewind_word();hp.counter-=1
+    low=24 if a['ascension']>=7 else 22
+    roster=[('FungiBeast',low+hp.bounded(29-low)) for _ in range(3)]
+    if hp.state()!=expected['monster_hp'] or [(m.id,m.max_hp) for m in right.monsters]!=roster:return False
+    misc.bounded(26 if a['runMode']['is_daily'] else 11)
+    deck=_shuffle(shuffle.long(),left.deck)
+    ids={r.id for r in left.relics}
+    intents=[_opening_intent('ATTACK' if ai.bounded(100)<60 else 'BUFF',ids,True) for _ in roster]
+    expected.update(misc=misc.state(),ai=ai.state(),shuffle=shuffle.state())
+    lament=any(r.id=='NeowsBlessing' and r.counter>0 for r in left.relics)
+    energy=3+len(ids & {'Ectoplasm','Cursed Key','Coffee Dripper','Fusion Hammer','Sozu','Runic Dome',
+                          'Velvet Choker',"Philosopher's Stone",'Busted Crown','Mark of Pain','Lantern'})
+    return ([(m.current_hp,m.intent) for m in right.monsters]==[(1 if lament else hp,s) for (_,hp),s in zip(roster,intents)]
+            and right.player==left.player.model_copy(update={'current_hp':min(left.player.max_hp,left.player.current_hp+_combat_opening_heal(ids)),
+                    'energy':energy+_opening_energy_bonus(left,True),'block':0})
+            and right.relics==_opening_relic_counters(left)
+            and _event_opening_cards(left,right,b,deck,expected,True))
 
 
 def _colosseum_slavers(before,after,a,b):
@@ -1426,31 +1469,14 @@ def _blacksmith_rummage(left,right,a,b):
             or _controls(event)!=[(0,True)] or _streams(a)!=_streams(b) or left.potions!=right.potions
             or any(a['runMode'].get(k) for k in ('is_daily','is_trial','is_endless'))):
         return False
-    relics=list(left.relics)
-    ids={r.id for r in relics}
+    ids={r.id for r in left.relics}
     if 'WarpedTongs' in ids or not right.relics or (right.relics[-1].id,right.relics[-1].counter)!=('WarpedTongs',-1):
         return False
     raw_old,raw_new=a['player']['masterDeck'],b['player']['masterDeck']
-    hp,max_hp,gold=left.player.current_hp,left.player.max_hp,left.player.gold
-    ward=next((i for i,r in enumerate(relics) if r.id=='Omamori' and r.counter>0),None)
-    if ward is not None:
-        relics[ward]=relics[ward].model_copy(update={'counter':relics[ward].counter-1})
-        if raw_old!=raw_new:return False
-    else:
-        if (len(raw_new)!=len(raw_old)+1 or raw_new[:-1]!=raw_old
-                or raw_new[-1]['uuid'] in {c['uuid'] for c in raw_old}
-                or not right.deck or (right.deck[-1].id,right.deck[-1].type,right.deck[-1].upgrades,
-                                      right.deck[-1].is_bottled)!=('Pain','CURSE',0,False)):
-            return False
-        for relic in relics:  # The curse's pickup hooks run in inventory order.
-            if relic.id=='Darkstone Periapt':
-                max_hp+=6
-                if 'Mark of the Bloom' not in ids:hp+=6
-            if relic.id=='CeramicFish' and 'Ectoplasm' not in ids:
-                gold+=9
-                if 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids:hp=min(max_hp,hp+5)
-    return (right.relics[:-1]==relics and right.player==left.player.model_copy(
-        update={'current_hp':hp,'max_hp':max_hp,'gold':gold}))
+    award=curse_awards(left,right,('Pain',))
+    if award is None or raw_new[:len(raw_old)]!=raw_old:return False
+    accepted,relics=award
+    return right.relics[:-1]==relics and right.player==curse_award_player(left.player,left.relics,len(accepted))
 
 
 def _mushrooms_eat(left,right,a,b):
@@ -1459,30 +1485,13 @@ def _mushrooms_eat(left,right,a,b):
             or _controls(right.event)!=[(0,True)] or _streams(a)!=_streams(b)
             or left.potions!=right.potions or any(a['runMode'].get(k) for k in ('is_daily','is_trial','is_endless'))):
         return False
-    relics=list(left.relics)
-    ids={r.id for r in relics}
-    ward=next((i for i,r in enumerate(relics) if r.id=='Omamori' and r.counter>0),None)
-    max_hp,hp,gold=left.player.max_hp,left.player.current_hp,left.player.gold
-    healing='Mark of the Bloom' not in ids
-    if healing:
-        hp=min(max_hp,hp+max_hp//4)
-    if ward is not None:
-        relics[ward]=relics[ward].model_copy(update={'counter':relics[ward].counter-1})
-        if left.deck!=right.deck:return False
-    else:
-        if (len(right.deck)!=len(left.deck)+1 or right.deck[:-1]!=left.deck
-                or right.deck[-1].uuid in {c.uuid for c in left.deck}
-                or (right.deck[-1].id,right.deck[-1].type,right.deck[-1].upgrades,right.deck[-1].is_bottled)!=('Parasite','CURSE',0,False)):
-            return False
-        for relic in relics:  # onObtainCard fires in relic inventory order.
-            if relic.id=='Darkstone Periapt':
-                max_hp+=6
-                hp+=6*healing
-            if relic.id=='CeramicFish' and 'Ectoplasm' not in ids:
-                gold+=9
-                if healing and 'Bloody Idol' in ids:hp=min(max_hp,hp+5)
-    return right.relics==relics and right.player==left.player.model_copy(
-        update={'current_hp':hp,'max_hp':max_hp,'gold':gold})
+    award=curse_awards(left,right,('Parasite',))
+    if award is None:return False
+    accepted,relics=award
+    player=left.player
+    if not any(r.id=='Mark of the Bloom' for r in left.relics):
+        player=player.model_copy(update={'current_hp':min(player.max_hp,player.current_hp+player.max_hp//4)})
+    return right.relics==relics and right.player==curse_award_player(player,left.relics,len(accepted))
 
 
 def library_selection_receipt(before,after,target):
@@ -1524,11 +1533,12 @@ def _golden_idol_take(left,right,a,b):
 
 def _mind_bloom_ward(before, after):
     left, right = before.state, after.state
-    relics = list(left.relics)
-    ward = next((i for i, r in enumerate(relics) if r.id == 'Omamori' and r.counter > 0), None)
-    if ward is None:
+    if not any(r.id == 'Omamori' and r.counter > 0 for r in left.relics):
         return None  # With no charge, the normal receipt checks the added Doubt.
-    relics[ward] = relics[ward].model_copy(update={'counter': relics[ward].counter - 1})
+    award = curse_awards(left, right, ('Doubt',))
+    if award is None:
+        return False
+    _, relics = award
     a, b = json.loads(before.raw_json), json.loads(after.raw_json)
     event = right.event
     hp = left.player.current_hp if any(r.id == 'Mark of the Bloom' for r in relics) else left.player.max_hp
@@ -1540,19 +1550,137 @@ def _mind_bloom_ward(before, after):
             and right.player == left.player.model_copy(update={'current_hp': hp}))
 
 
+def card_award_player(player, relics, count):
+    """Account for obtained cards, not blocked curses or merely offered cards."""
+    ids = {r.id for r in relics}
+    if not count or 'CeramicFish' not in ids or 'Ectoplasm' in ids:
+        return player
+    hp = player.current_hp
+    if 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids:
+        hp = min(player.max_hp, hp + 5 * count)
+    return player.model_copy(update={'gold': player.gold + 9 * count, 'current_hp': hp})
+
+
+def curse_awards(left, right, offered, *, exact_deck=True):
+    """Bind a batch of direct curse awards to the deck and to Omamori's exact debit.
+
+    A caller still has to prove the action's phase and independent rewards.
+    Keep consumed charges separate from obtained cards: pickup hooks only run
+    for the latter. A newly obtained Omamori cannot pay for earlier awards.
+    """
+    relics = list(left.relics)
+    ward = next((i for i, r in enumerate(relics) if r.id == 'Omamori'), None)
+    blocked = min(len(offered), max(0, relics[ward].counter)) if ward is not None else 0
+    accepted = tuple(offered[blocked:])
+    if ward is not None:
+        relics[ward] = relics[ward].model_copy(update={'counter': relics[ward].counter - blocked})
+        if [r for r in right.relics if r.id == 'Omamori'] != [relics[ward]]:
+            return None
+    old = {c.uuid for c in left.deck}
+    added = [c for c in right.deck if c.uuid not in old and (c.type == 'CURSE' or c.id in CURSE_IDS)]
+    if (tuple(c.id for c in added) != accepted or len({c.uuid for c in added}) != len(added)
+            or any(not c.uuid or c.type != 'CURSE' or c.upgrades or c.is_bottled for c in added)):
+        return None
+    if exact_deck and right.deck != [*left.deck, *added]:
+        return None
+    for i, relic in enumerate(relics):
+        if relic.id == 'Du-Vu Doll':
+            if accepted:
+                relics[i] = relic.model_copy(update={'counter': sum(c.type == 'CURSE' for c in right.deck)})
+            if [r for r in right.relics if r.id == 'Du-Vu Doll'] != [relics[i]]:
+                return None
+    return accepted, relics
+
+
+def curse_award_player(player, relics, count):
+    ids = {r.id for r in relics}
+    if count and 'Darkstone Periapt' in ids:
+        player = player.model_copy(update={'max_hp': player.max_hp + 6 * count,
+            'current_hp': player.current_hp + (0 if 'Mark of the Bloom' in ids else 6 * count)})
+    return card_award_player(player, relics, count)
+
+
+def relic_upgrade_deck(old, new, relic, misc):
+    """Prove the two source-selected upgrades from a War Paint or Whetstone pickup."""
+    kind = {'War Paint':'SKILL', 'Whetstone':'ATTACK'}[relic]
+    chosen = set(_shuffle(misc.long(), [c.uuid for c in old if c.can_upgrade and c.type == kind])[:2])
+    if len(old) != len(new):
+        return False
+    for a, b in zip(old, new):
+        if a.uuid not in chosen:
+            if a.model_dump(exclude={'index','choice_index'}) != b.model_dump(exclude={'index','choice_index'}):
+                return False
+            continue
+        immutable = ('uuid','id','type','rarity','misc','is_bottled')
+        target = 'ALL_ENEMY' if a.id == 'Blind' and a.upgrades == 0 else a.target
+        if (b.upgrades != a.upgrades + 1 or b.target != target
+                or any(getattr(a,k) != getattr(b,k) for k in immutable)):
+            return False
+    return True
+
+
+def curse_claim(left, right, identity, *, heal=0, reward=None):
+    """Verify the curse, or the exact consumed Omamori charge, and its side effects."""
+    award = curse_awards(left, right, (identity,))
+    if award is None:
+        return False
+    accepted, relics = award
+    ids = {r.id for r in relics}
+    player = left.player
+    if heal and 'Mark of the Bloom' not in ids:
+        if 'Magic Flower' in ids:
+            heal = heal * 3 // 2
+        player = player.model_copy(update={'current_hp': min(player.max_hp, player.current_hp + heal)})
+    player = curse_award_player(player, left.relics, len(accepted))
+    if reward is not None:
+        relics.append(reward)
+    return right.relics == relics and right.potions == left.potions and right.player == player
+
+
+def _warded_dialog(before, after, name, end, curse, *, heal=0, mausoleum=False):
+    a, b = json.loads(before.raw_json), json.loads(after.raw_json)
+    left, right = before.state, after.state
+    if (not _room_context(a, b, name) or b['phase'] != 'EVENT' or b['roomPhase'] != 'EVENT'
+            or right.event is None or right.event.class_name != name or right.event.phase != end
+            or _controls(right.event) != [(0, True)] or left.keys != right.keys):
+        return False
+    expected = dict(_streams(a))
+    reward = None
+    if mausoleum:
+        if a['ascension'] < 15 or len(right.relics) != len(left.relics) + 1:
+            return False
+        misc = Stream(expected['misc']); misc.long()  # randomBoolean consumes one word, even at A15.
+        relic = Stream(expected['relic']); roll = relic.bounded(100)
+        tier = 'COMMON' if roll < 50 else 'UNCOMMON' if roll < 83 else 'RARE'
+        reward = right.relics[-1]
+        eligible = dict(chest_relic_pool(tier, left.character, {r.id for r in left.relics}))
+        if reward.id not in eligible:
+            return False
+        expected.update(misc=misc.state(), relic=relic.state())
+    return expected == _streams(b) and curse_claim(left, right, curse, heal=heal, reward=reward)
+
+
 def _verify(before,after,button):
     left,right=before.state,after.state;e=left.event
     key=(e.id,e.class_name,e.phase,button)
+    if any(r.id == 'Omamori' and r.counter > 0 for r in left.relics):
+        if key == ('Forgotten Altar','ForgottenAltar','0',2):
+            return _warded_dialog(before, after, 'ForgottenAltar', '99', 'Decay')
+        if key == ('The Mausoleum','TheMausoleum','INTRO',0) and left.ascension_level >= 15:
+            return _warded_dialog(before, after, 'TheMausoleum', 'RESULT', 'Writhe', mausoleum=True)
+        if key == ('Winding Halls','WindingHalls','1',1):
+            heal = math.floor(left.player.max_hp * (.2 if left.ascension_level >= 15 else .25) + .5)
+            return _warded_dialog(before, after, 'WindingHalls', '2', 'Writhe', heal=heal)
     if key==('Liars Game','Sssserpent','AGREE',0):
-        relics=list(left.relics)
-        ward=next((i for i,r in enumerate(relics) if r.id=='Omamori' and r.counter>0),None)
-        if ward is not None:
+        if any(r.id=='Omamori' and r.counter>0 for r in left.relics):
+            award=curse_awards(left,right,('Doubt',))
+            if award is None:return False
+            _,relics=award
             a,b=json.loads(before.raw_json),json.loads(after.raw_json)
             event=right.event
             ids={r.id for r in relics}
             gold=(150 if left.ascension_level>=15 else 175) if 'Ectoplasm' not in ids else 0
             heal=5 if gold and 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids else 0
-            relics[ward]=relics[ward].model_copy(update={'counter':relics[ward].counter-1})
             return (_room_context(a,b,'Sssserpent') and a['phase']==b['phase']=='EVENT'
                     and a['roomPhase']==b['roomPhase']=='EVENT' and _streams(a)==_streams(b)
                     and event is not None and (event.id,event.class_name,event.phase)==('Liars Game','Sssserpent','COMPLETE')
@@ -1586,14 +1714,16 @@ def _verify(before,after,button):
     tomb=key==('Tomb of Lord Red Mask','TombRedMask','INTRO',0) and any(r.id=='Red Mask' for r in left.relics)
     joust=key[:2]==('The Joust','TheJoust') and e.phase in ('EXPLANATION','PRE_JOUST','JOUST')
     mushrooms=key==('Mushrooms','Mushrooms','0',1)
+    mushrooms_toolbox=key==('Mushrooms','Mushrooms','2',0) and right.screen_type=='CARD_REWARD'
     blacksmith=key==('Accursed Blacksmith','AccursedBlacksmith','0',1)
     event_fight=key in {('Mysterious Sphere','MysteriousSphere','PRE_COMBAT',0),('MindBloom','MindBloom','INTRO',0)}
     if not (golden or simple or designer or dead or dead_fight or altar or coin or bandits or bandits_pay or house or amp or colosseum
             or skull or skull_potion or library or falling or sensory or fountain or tomb or joust
-            or mushrooms or blacksmith or event_fight):return None
+            or mushrooms or mushrooms_toolbox or blacksmith or event_fight):return None
     a,b=json.loads(before.raw_json),json.loads(after.raw_json)
     if golden:return _golden_idol_take(left,right,a,b)
     if mushrooms:return _mushrooms_eat(left,right,a,b)
+    if mushrooms_toolbox:return _mushrooms_toolbox(before,after,a,b)
     if blacksmith:return _blacksmith_rummage(left,right,a,b)
     if fountain:return _fountain(left,right,a,b)
     if joust:return _joust(left,right,a,b,button)
@@ -1694,7 +1824,11 @@ def event_receipt(before,after,button):
 
 def _astrolabe_targets(a,index):
     sel=a.get('interaction',{}).get('selection') or {}
-    if (a.get('phase'),a.get('room'),a.get('roomPhase'),a.get('act'),a.get('floor'))!=('CARD_SELECT','NeowRoom','EVENT',1,0):
+    neow=(a.get('phase'),a.get('room'),a.get('roomPhase'),a.get('act'),a.get('floor'))==('CARD_SELECT','NeowRoom','EVENT',1,0)
+    chest=a.get('interaction',{}).get('chest') or {}
+    boss=((a.get('phase'),a.get('room'),a.get('roomPhase'))==('CARD_SELECT','TreasureRoomBoss','COMPLETE')
+          and chest.get('boss') is True and chest.get('open') is True)
+    if not (neow or boss):
         return []
     if (sel.get('kind'),sel.get('purpose'),sel.get('count'),sel.get('auto_confirm'))!=('grid','transform',3,True):
         return []
@@ -1707,9 +1841,13 @@ def _astrolabe_targets(a,index):
 
 def _astrolabe_landing(a,b):
     event=b.get('interaction',{}).get('event') or {}
-    return ((b['phase'],b['room'],b['roomPhase'],event.get('id'),event.get('class_name'),event.get('phase'))==
+    neow=((b['phase'],b['room'],b['roomPhase'],event.get('id'),event.get('class_name'),event.get('phase'))==
             ('NEOW','NeowRoom','EVENT','Neow','NeowEvent','99')
-            and [(x['button_index'],x['enabled']) for x in event['choices']]==[(0,True)]
+            and [(x['button_index'],x['enabled']) for x in event['choices']]==[(0,True)])
+    boss=(a['room']=='TreasureRoomBoss' and (b['phase'],b['room'],b['roomPhase'])==('PROCEED','TreasureRoomBoss','COMPLETE')
+          and a['interaction']['chest']==b['interaction']['chest']
+          and b['interaction']['flow']['route']=='next_act')
+    return ((neow or boss)
             and all(a[k]==b[k] for k in ('seed','floor','act','ascension','runMode','map','history','observedKeys','firstRoomChosen'))
             and not b.get('rewards') and not b.get('cardSelection'))
 
@@ -1741,7 +1879,7 @@ def astrolabe_selection_receipt(a,b,index):
     try:
         targets=_astrolabe_targets(a,index)
         if not targets or not _astrolabe_landing(a,b):return False
-        if any(a['player'][key]!=b['player'][key] for key in ('hp','maxHp','gold','relics','potions')):return False
+        if a['player']['potions']!=b['player']['potions']:return False
         pools,colors=facts['catalog'],facts['colors']
         roles={'IRONCLAD':'RED','THE_SILENT':'GREEN','DEFECT':'BLUE','WATCHER':'PURPLE'}
         streams=_streams(a);misc=Stream(streams['misc'])
@@ -1759,13 +1897,37 @@ def astrolabe_selection_receipt(a,b,index):
         removed={c['uuid'] for c in targets};seen={c['uuid'] for c in old}
         if not removed<=seen or not all(c['uuid'] in seen for c in targets):return False
         retained=[_card_facts(c) for c in old if c['uuid'] not in removed]
+        relics=copy.deepcopy(a['player']['relics'])
+        ward=next((r for r in relics if r['id']=='Omamori' and r['counter']>0),None)
+        if ward is not None:
+            unblocked=[]
+            for card in expected:
+                if card[1]==0 and ward['counter']>0:
+                    ward['counter']-=1
+                else:
+                    unblocked.append(card)
+            expected=unblocked
+        ids={r['id'] for r in relics}
+        maximum=max(1,a['player']['maxHp']-3*sum(c['id']=='Parasite' for c in targets))
+        hp=min(maximum,a['player']['hp'])
+        gold=a['player']['gold']
+        curse_count=sum(ups==0 for _,ups in expected)
+        if 'Darkstone Periapt' in ids:
+            maximum+=6*curse_count
+            if 'Mark of the Bloom' not in ids:hp+=6*curse_count
+        if 'CeramicFish' in ids and 'Ectoplasm' not in ids:
+            gold+=9*len(expected)
+            if 'Bloody Idol' in ids and 'Mark of the Bloom' not in ids:hp=min(maximum,hp+5*len(expected))
+        for relic in relics:
+            if relic['id']=='Du-Vu Doll':relic['counter']=sum(c['type']=='CURSE' for c in new)
+        if (hp,maximum,gold,relics)!=(b['player']['hp'],b['player']['maxHp'],b['player']['gold'],b['player']['relics']):return False
         additions=new[len(retained):]
         added={c['uuid'] for c in additions}
         def fresh_misc(card):
             if card['id']=='Genetic Algorithm':
                 return card['misc']==card['baseBlock']==1
             return card['misc']==0
-        return ([_card_facts(c) for c in new[:len(retained)]]==retained and len(added)==3 and not added&seen
+        return ([_card_facts(c) for c in new[:len(retained)]]==retained and len(added)==len(expected) and not added&seen
                 and [(c['id'],c['timesUpgraded']) for c in additions]==expected
                 and all(not c['bottled'] and c['upgraded']==bool(c['timesUpgraded']) and fresh_misc(c) for c in additions))
     except (KeyError,IndexError,TypeError,ValueError):return False

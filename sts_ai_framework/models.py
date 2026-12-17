@@ -239,7 +239,6 @@ class GameState(BaseModel):
     current_map_node: Optional[CurrentMapNodeState] = None
     current_map_choices: List[MapChoiceState] = []
     screen_type: Optional[str] = "NONE"
-    post_boss_card_reward: bool = False
     choice_list: Optional[List[str]] = []
     reward_card_ids: Optional[List[str]] = []
     card_reward_cards: List[Card] = Field(default_factory=list)
@@ -258,7 +257,6 @@ class GameState(BaseModel):
     can_proceed: bool = False
     can_cancel: bool = False
     grid_selected_count: int = 0
-    grid_confirm_up: bool = False
     grid_num_cards: int = 1
     grid_purpose: str = ""
     visible_boss: str = "NO_BOSS"

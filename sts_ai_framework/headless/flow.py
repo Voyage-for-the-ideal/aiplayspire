@@ -230,13 +230,16 @@ def _keys_preserved(left, right):
     return all(k in right.keys.model_fields_set and getattr(right.keys, k) for k in left.keys.model_fields_set if getattr(left.keys, k))
 
 
-def _next_act(left, right, a, b, f, g):
+def _next_act(left, right, a, b, f, g, before_sequence):
     # startNextAct creates the dungeon then opens its map. Before the first
     # click the previous boss chest can still own the sentinel current node.
     chest = a.get('interaction', {}).get('chest') or {}
+    receipt = a.get('driver_receipt') or {}
+    skipped_here = (receipt.get('method') == 'skipBossRelic' and receipt.get('args') == []
+                    and receipt.get('sequence') == before_sequence)
     skipped = (a.get('phase') == 'PROCEED' and chest.get('boss') is True and chest.get('open') is False
                and chest == b.get('interaction', {}).get('chest')
-               and _path(f)[-1:] == [(-1, 15)] and f.get('bosses_remaining') == 1
+               and _path(f)[-1:] == [(-1, 15)] and skipped_here
                and f.get('dungeon') == _DUNGEONS[left.act]
                and g.get('dungeon') == _DUNGEONS[right.act])
     boss_placeholder = (a.get('room') == b.get('room') == 'TreasureRoomBoss'
@@ -295,13 +298,13 @@ def verify_flow(plan, after, evidence):
         return False
     if kind == "heart_step":
         target = evidence["target"]
-        if target == "ACT4": return left.act == 3 and all(getattr(left.keys, k) for k in ("ruby", "emerald", "sapphire")) and _next_act(left, right, a, b, f, g)
+        if target == "ACT4": return left.act == 3 and all(getattr(left.keys, k) for k in ("ruby", "emerald", "sapphire")) and _next_act(left, right, a, b, f, g, plan.before.sequence)
         if target == "VICTORY":
             t = terminal_facts(b)
             return same_room and t is not None and t["outcome"] == "victory" and not t["heart"] and left.deck == right.deck
         return same_room and right.event is not None and right.event.class_name == "SpireHeart" and right.event.phase == target and _same_inventory(left, right) and right.player == left.player
     route = evidence["route"]
-    if route == "next_act": return left.act in (1, 2) and _next_act(left, right, a, b, f, g)
+    if route == "next_act": return left.act in (1, 2) and _next_act(left, right, a, b, f, g, plan.before.sequence)
     if route == 'shop_return':
         try:
             rng_unchanged=_shop_return_rng(a)==_shop_return_rng(b)

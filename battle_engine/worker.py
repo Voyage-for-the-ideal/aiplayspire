@@ -6,10 +6,13 @@ import queue
 import subprocess
 import threading
 
+from .state_keys import PACKED_STATE_KEYS, STATE_KEY_ENCODING
+
 
 class Worker:
-    def __init__(self, executable):
+    def __init__(self, executable, *, packed_keys=False):
         self.executable = str(executable)
+        self.packed_keys = packed_keys
         self.process = None
         self.serial = 0
         self.generation = 0
@@ -61,6 +64,9 @@ class Worker:
                 self._start()
             self.serial += 1
             request = dict(request, request_id=self.serial)
+            packed = self.packed_keys and request.get("operation", "search") in ("search", "predict", "fingerprint")
+            if packed:
+                request[STATE_KEY_ENCODING] = PACKED_STATE_KEYS
             try:
                 self.process.stdin.write((json.dumps(request, ensure_ascii=True, separators=(",", ":")) + "\n").encode())
                 self.process.stdin.flush()
@@ -84,6 +90,8 @@ class Worker:
                 result = json.loads(line)
                 if not isinstance(result, dict) or result.get("request_id") != self.serial or not isinstance(result.get("supported"), bool):
                     raise ValueError("worker_response_identity_mismatch")
+                if packed and result["supported"] and result.get(STATE_KEY_ENCODING) != PACKED_STATE_KEYS:
+                    raise ValueError("worker_state_key_encoding_mismatch")
                 if "metrics" in result and not isinstance(result["metrics"], dict):
                     raise ValueError("invalid_worker_metrics")
                 result.setdefault("metrics", {})["worker_generation"] = self.generation

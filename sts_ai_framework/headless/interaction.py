@@ -200,19 +200,32 @@ class IroncladInteractionBridge:
         return frame
 
     def observe_outcome(self, raw: dict, *, run_id: str, sequence: int, combat, import_snapshot) -> InteractionFrame:
-        """Read-only menu outcome: a known combat-start selection has no menu actions."""
-        from .combat import is_gambler_selection, validate_selection_import
-        if not is_gambler_selection(raw):return self.observe(raw,run_id=run_id,sequence=sequence)
+        """A verified native handoff is observed here, but acts through the combat bridge."""
+        from .combat import is_gambler_selection, is_single_hand, validate_selection_import
+        chip=is_gambler_selection(raw)
+        nightmare=is_single_hand(raw) and raw.get('interaction',{}).get('selection',{}).get('purpose')=='nightmare'
+        if not (chip or nightmare):return self.observe(raw,run_id=run_id,sequence=sequence)
         if not isinstance(raw.get('interaction'),dict) or raw['interaction'].get('schema')!=INTERACTION_SCHEMA:
             raise HeadlessContractError('Requires structured '+INTERACTION_SCHEMA)
-        # Only the relic's initial combat boundary belongs to a menu action.
-        # Potion selections and arbitrary HAND_SELECT screens keep their own routes.
         s=raw['combat']['snapshot'];h=s['hand_select_screen_state'];p=s['player_state']
-        relics=[r for r in p['relics'] if r['relic_id']=='Gambling Chip']
-        if (h['current_action_state'].get('state',{}).get('notchip') is not False or s.get('turn')!=1
-                or h.get('selected_cards')!=[] or len(relics)!=1
-                or relics[0].get('_private',{}).get('GamblingChip.activated') is not True):
-            raise HeadlessContractError('Unsupported menu-to-combat selection boundary')
+        if chip:
+            relics=[r for r in p['relics'] if r['relic_id']=='Gambling Chip']
+            if (h['current_action_state'].get('state',{}).get('notchip') is not False or s.get('turn')!=1
+                    or h.get('selected_cards')!=[] or len(relics)!=1
+                    or relics[0].get('_private',{}).get('GamblingChip.activated') is not True):
+                raise HeadlessContractError('Unsupported menu-to-combat selection boundary')
+            purpose,count='gamble',99
+        else:
+            driver=raw.get('driver_receipt') or {}
+            moved=driver.get('combat_selection_commit') or {}
+            if ((driver.get('method'),driver.get('args'),driver.get('sequence'))!=('confirmHandSelect',[],sequence)
+                    or (moved.get('source_action'),moved.get('destination'),moved.get('turn'))!=('DiscardAction','discard_pile',s['turn'])
+                    or not moved.get('selected_uuids') or len(set(moved['selected_uuids']))!=len(moved['selected_uuids'])
+                    or not set(moved['selected_uuids'])<={c['uuid'] for c in p['discard_pile']}
+                    or h['current_action_state'].get('state',{}).get('source')!='Night Terror'
+                    or h.get('selected_cards')!=[]):
+                raise HeadlessContractError('Unbound discard-to-Nightmare handoff')
+            purpose,count='nightmare',1
         candidate=copy.deepcopy(combat).observe(raw,run_id=run_id,sequence=sequence)
         validate_selection_import(candidate,import_snapshot(candidate.snapshot))
         # Do not enumerate or prepare a native choice here. Preserve this
@@ -221,7 +234,7 @@ class IroncladInteractionBridge:
         state=trial.map_state(json.loads(frozen),run_id=run_id,sequence=sequence)
         if state.character not in self._characters:raise HeadlessContractError('Character outside configured interaction contract')
         data=state.model_dump(exclude_unset=True)
-        data.update(can_proceed=False,choice_list=[],grid_purpose='gamble',grid_num_cards=99)
+        data.update(can_proceed=False,choice_list=[],grid_purpose=purpose,grid_num_cards=count)
         frame=InteractionFrame(run_id,_int(sequence,'sequence',0),frozen,_json(GameState(**data).model_dump(exclude_unset=True)),(),
                                native_combat_handoff=True)
         self._mapper=trial
@@ -603,6 +616,7 @@ def _selection_committed(before, after, purpose, uuids):
     if purpose == "upgrade": return set(right) == set(left) and all(right[u].id == left[u].id and right[u].upgrades == left[u].upgrades + 1 for u in selected)
     if purpose == "transform": return len(right) == len(left) and not selected & set(right) and len(set(right) - set(left)) == len(selected)
     if purpose == "duplicate":
+        from .event_receipts import card_award_player
         def facts(card):return card.model_dump(exclude={'index','choice_index'})
         # A fresh stat-equivalent copy has not calculated live damage/block.
         # Base stats and persistent misc still have to match the source.
@@ -620,8 +634,8 @@ def _selection_committed(before, after, purpose, uuids):
             if match is None:return False
             added.pop(match)
         return (set(left) <= set(right) and all(facts(left[u])==facts(right[u]) for u in left)
-                and not added
-                and before.player==after.player and before.relics==after.relics and before.potions==after.potions)
+                and not added and card_award_player(before.player,before.relics,len(selected))==after.player
+                and before.relics==after.relics and before.potions==after.potions)
     if purpose == "bottle": return set(left) == set(right) and all(right[u].is_bottled and not left[u].is_bottled for u in selected)
     return False
 
@@ -1914,12 +1928,39 @@ def _meditate_finished(before, after, targets):
     relics={r['id'] for r in old['relics']}
     old_powers={p['id']:p['amount'] for p in old['powers']}
     new_powers={p['id']:p['amount'] for p in new['powers']}
+    driver=b.get('driver_receipt') or {}
+    move=driver.get('combat_selection_commit')
+    witness=(before.sequence+1==after.sequence
+             and (driver.get('method'),driver.get('card_uuid'),driver.get('sequence'))==('chooseGridCard',targets[-1],after.sequence)
+             and move=={'source_action':'MeditateAction','selected_uuids':targets,
+                        'destination':'retained_hand','turn':a['combat_receipt']['turn']})
+    if move is not None and not witness:return False
     stance=new['stance']=='Calm'
     if (new['stance']=='Divinity' and 'Damaru' in relics and old_powers.get('Mantra')==9
             and 'Mantra' not in new_powers):
         stance=True  # Damaru adds the tenth Mantra on the new turn.
     next_screen=b['phase']=='PLAYER_TURN'
-    if b['phase']=='CARD_SELECT' and 'Melange' in relics:
+    if witness and next_screen and new['stance'] is None and old_powers.get('Mayhem')==1:
+        played=a['combat_receipt']['played_card_uuids']
+        actual=b['combat_receipt']['played_card_uuids']
+        # Mayhem can play Empty Mind after the normal draw, leaving Calm.
+        empty_mind=[c['uuid'] for c in old['drawPile'] if c['id']=='EmptyMind']
+        fresh_discard={c['uuid'] for c in new['discardPile']}
+        stance=(actual[:-1]==played and bool(actual) and actual[-1] in empty_mind
+                and actual[-1] in fresh_discard
+                and b['combat']['snapshot']['player_state']['stance']=='Neutral')
+    if witness and b['phase']=='CARD_SELECT' and old_powers.get('WireheadingPower',0)>0 and old['drawPile']:
+        control=b['interaction']['selection'];view=b['cardSelection']
+        count=old_powers['WireheadingPower']+2*('GoldenEye' in relics)
+        top=old['drawPile'][::-1][:count]
+        next_screen=(control.get('purpose')=='scry' and control.get('count')==count
+            and (control.get('locked'),control.get('can_confirm'),control.get('can_pick_zero'),
+                 control.get('any_number'),control.get('auto_confirm'))==(False,True,True,True,True)
+            and view.get('kind')=='grid' and view.get('selected')==[]
+            and [c['uuid'] for c in view['options']]==[c['uuid'] for c in top]
+            and _card_preview_free(new['drawPile'])==_card_preview_free(old['drawPile'])
+            and b['combat_receipt']['played_card_uuids']==a['combat_receipt']['played_card_uuids'])
+    if b['phase']=='CARD_SELECT' and not next_screen and 'Melange' in relics:
         from .event_receipts import Stream, _streams
         control=b['interaction']['selection'];view=b['cardSelection']
         count=3+2*('GoldenEye' in relics)
@@ -2041,6 +2082,22 @@ def _combat_move(before, after, purpose, uuids, copies):
 
 
 def _effects_match(before, after, effects, followup, transition, *, native_combat_handoff=False):
+    from .event_receipts import CURSE_IDS, curse_awards
+    offered_curses = tuple(e['card_id'] for e in effects
+        if e['type'] == 'add_card' and e.get('card_id') in CURSE_IDS
+        for _ in range(e.get('count', e.get('amount', 1))))
+    blocked = 0
+    if offered_curses:
+        independent = any(e['type'] not in {'add_card', 'gain_gold', 'lose_gold', 'gain_hp', 'full_heal',
+                                            'gain_max_hp', 'lose_max_hp'} or
+                          e['type'] == 'add_card' and e.get('card_id') not in CURSE_IDS for e in effects)
+        award = curse_awards(before, after, offered_curses, exact_deck=not independent)
+        if award is None:
+            return False
+        accepted, expected_relics = award
+        blocked = len(offered_curses) - len(accepted)
+        if not independent and (after.relics != expected_relics or after.potions != before.potions):
+            return False
     # Pure resource rewards/costs do not also grant or mutate inventory.
     if all(e['type'] in {'gain_gold','lose_gold','lose_all_gold','gain_hp','full_heal','gain_max_hp','lose_max_hp'} for e in effects):
         if before.deck != after.deck or before.relics != after.relics or before.potions != after.potions:
@@ -2120,12 +2177,19 @@ def _effects_match(before, after, effects, followup, transition, *, native_comba
         elif kind == "add_card":
             identity = effect.get("card_id")
             count=effect.get("count",effect.get("amount",1))
-            if Counter(c.id for c in after.deck)[identity] - Counter(c.id for c in before.deck)[identity] != count:return False
-            known=_deck(before)
-            obtained=[c for c in after.deck if c.uuid not in known and c.id==identity]
-            if len(obtained)!=count:return False
+            if identity in CURSE_IDS:
+                spent = min(blocked, count)
+                blocked -= spent
+                count -= spent
+                curse_count = count
+            else:
+                if Counter(c.id for c in after.deck)[identity] - Counter(c.id for c in before.deck)[identity] != count:return False
+                known=_deck(before)
+                obtained=[c for c in after.deck if c.uuid not in known and c.id==identity]
+                if len(obtained)!=count:return False
+                curse_count = sum(c.type=='CURSE' for c in obtained)
             if 'Darkstone Periapt' in ids:
-                maximum,hp=gain_max_health(6*sum(c.type=='CURSE' for c in obtained))
+                maximum,hp=gain_max_health(6*curse_count)
             if count and 'CeramicFish' in ids and 'Ectoplasm' not in ids:
                 gold+=9*count
                 if 'Bloody Idol' in ids and not bloom:hp=min(maximum,hp+5*count)
@@ -2218,8 +2282,8 @@ def _wheel_effect(before, after, facts):
     if left.event is None or left.event.class_name != 'GremlinWheelGame': return False
     stage = facts['stage']
     relics={r.id for r in left.relics}
-    darkstone_claim=(stage=='COMPLETE' and facts['result']==3 and 'Darkstone Periapt' in relics
-                     and 'Omamori' not in relics and 'Mark of the Bloom' not in relics)
+    ward=any(r.id=='Omamori' and r.counter>0 for r in left.relics)
+    darkstone_claim=(stage=='COMPLETE' and facts['result']==3 and 'Darkstone Periapt' in relics and not ward)
     if darkstone_claim:
         # The wheel UI recomputes this preview from live max HP even after
         # claiming a different result. Bind both values to the source formula.
@@ -2244,6 +2308,9 @@ def _wheel_effect(before, after, facts):
                 and _effects_match(left,right,effects,'EVENT',{'phases':['COMPLETE']}))
     if stage != 'COMPLETE' or observed['stage'] != 'LEAVE': return False
     result = facts['result']
+    if result == 3:
+        from .event_receipts import curse_claim
+        return right.event is not None and right.event.class_name == 'GremlinWheelGame' and curse_claim(left,right,'Decay')
     if result == 1:
         rows = raw.get('interaction',{}).get('rewards',[])
         return (right.screen_type=='COMBAT_REWARD' and right.room_phase=='COMPLETE'
@@ -2253,20 +2320,11 @@ def _wheel_effect(before, after, facts):
     effects = []
     followup, transition = 'EVENT', {'phases':['LEAVE']}
     if result == 2: effects = [{'type':'full_heal'}]
-    elif result == 3:
-        effects = [{'type':'add_card','card_id':'Decay','amount':1}]
-        # The shared add_card receipt already accounts for Darkstone Periapt.
     elif result == 4 and facts['purge_available']:
         effects = [{'type':'select_cards','purpose':'PURGE','count':1}]
         followup, transition = 'GRID', {'screens':['GRID']}
     elif result == 5: effects = [{'type':'lose_hp','amount':facts['hp_loss']}]
     if not _effects_match(left,right,effects,followup,transition): return False
-    if result == 3:
-        old, new = _deck(left), _deck(right)
-        added = [c for c in right.deck if c.uuid not in old]
-        return (set(old)<=set(new) and all(new[u]==c for u,c in old.items()) and len(added)==1
-                and added[0].id=='Decay' and added[0].upgrades==0
-                and left.relics==right.relics and left.potions==right.potions)
     if result == 5:
         # The shared HP-loss checker validates revival amounts/counters. Preserve all
         # unrelated inventory while allowing only the consumed fairy/tail ledger.
@@ -2305,23 +2363,15 @@ def _we_meet_effect(before,after,receipt):
     reward=facts['reward_relic']
     upgrade_type={'War Paint':'SKILL','Whetstone':'ATTACK'}.get(reward['id']) if reward else None
     if upgrade_type:
-        from .event_receipts import Stream, _shuffle, _streams
+        from .event_receipts import Stream, _streams, relic_upgrade_deck
         try:
             streams=dict(_streams(json.loads(before.raw_json)))
             successor_streams=_streams(raw)
         except (KeyError,TypeError,ValueError):return False
         misc=Stream(streams['misc']);relic_rng=Stream(streams['relic'])
         relic_rng.bounded(100)
-        eligible=[c.uuid for c in expected_deck if c.can_upgrade and c.type==upgrade_type]
-        chosen=set(_shuffle(misc.long(),eligible)[:2])
+        if not relic_upgrade_deck(expected_deck,right.deck,reward['id'],misc):return False
         if dict(streams,misc=misc.state(),relic=relic_rng.state())!=successor_streams:return False
-        if len(expected_deck)!=len(right.deck):return False
-        immutable=('uuid','id','type','rarity','target','misc','is_bottled')
-        for old_card,new_card in zip(expected_deck,right.deck,strict=True):
-            if old_card.uuid not in chosen:
-                if deck([old_card])!=deck([new_card]):return False
-            elif (new_card.upgrades!=old_card.upgrades+1 or
-                    any(getattr(old_card,k)!=getattr(new_card,k) for k in immutable)):return False
     elif deck(right.deck)!=deck(expected_deck):return False
     extra_slots=2 if reward is not None and reward['id']=='Potion Belt' else 0
     if len(right.potions)!=len(left.potions)+extra_slots:return False
@@ -2406,10 +2456,35 @@ def _codex_insertion(plan, after, evidence, driver):
                 ==('CodexAction',plan.action.native_args[0],offer['uuid'],offer['id'],upgrades,'draw_pile'))
 
 
+def _discovery_insertion(plan, after, evidence, driver):
+    """Bind Discovery's generated copy from its action receipt before combat piles clear."""
+    before=plan.before
+    effect=driver.get('combat_card_insertion')
+    if not isinstance(effect,dict) or before.sequence+1!=after.sequence:
+        return False
+    if (driver.get('sequence'),driver.get('method'),driver.get('args'))!=(after.sequence,'chooseRewardCard',list(plan.action.native_args)):
+        return False
+    offer=evidence['card']; left=before.state
+    old={c.uuid for c in left.deck+left.hand+left.draw_pile+left.discard_pile+left.exhaust_pile+left.card_reward_cards}
+    created=effect.get('created_uuid')
+    upgrades=offer['upgrades']
+    if (offer['type'] not in ('CURSE','STATUS')
+            and any(p.get('id')=='MasterRealityPower' for p in json.loads(before.raw_json)['player'].get('powers',[]))):
+        upgrades+=1
+    return (evidence['copies']==effect.get('copies') and effect.get('free_for_turn') is True
+            and isinstance(created,str) and bool(created) and created not in old and created!=offer['uuid']
+            and effect.get('destination') in ('hand','discard_pile')
+            and type(effect.get('index')) is int and type(effect.get('upgrades')) is int
+            and (effect.get('source_action'),effect.get('index'),effect.get('offered_uuid'),effect.get('card_id'),
+                 effect.get('upgrades'))
+                ==('DiscoveryAction',plan.action.native_args[0],offer['uuid'],offer['id'],upgrades))
+
+
 _SELECTION_COMMITS={
     'scry':('ScryAction','confirmGrid','grid','discard_pile'),
     'retain':('RetainCardsAction','confirmHandSelect','hand','retained_hand'),
     'discard':('DiscardAction','confirmHandSelect','hand','discard_pile'),
+    'topdeck':(None,'confirmHandSelect','hand','draw_pile'),
 }
 
 
@@ -2419,6 +2494,9 @@ def _combat_selection_commit(plan,after,evidence,driver):
     effect=driver['combat_selection_commit']
     a=json.loads(before.raw_json)
     selector=a.get('interaction',{}).get('selection') or {}
+    if evidence['purpose']=='topdeck':
+        name=selector.get('source_action')
+        if name not in ('SetupAction','PutOnDeckAction') or len(evidence['uuids'])!=1:return False
     turn=(a.get('combat_receipt') or {}).get('turn')
     return (isinstance(effect,dict) and before.sequence+1==after.sequence and a.get('roomPhase')=='COMBAT'
             and (selector.get('kind'),selector.get('purpose'),selector.get('can_confirm'))==(kind,evidence['purpose'],True)
@@ -2427,6 +2505,79 @@ def _combat_selection_commit(plan,after,evidence,driver):
             and type(turn) is int and type(effect.get('turn')) is int and effect['turn']==turn
             and (effect.get('source_action'),effect.get('destination'),effect.get('selected_uuids'))
                  ==(name,destination,evidence['uuids']))
+
+
+def _foreign_influence_with_dead_branch(before,after,offer):
+    from .event_receipts import Stream, _streams
+    a,b=json.loads(before.raw_json),json.loads(after.raw_json)
+    left,right=before.state,after.state
+    old,new=a['player'],b['player']
+    relics={r.id for r in left.relics}
+    if ('Dead Branch' not in relics or 'Strange Spoon' in relics or len(old['hand'])>8
+            or b['phase']!='PLAYER_TURN' or left.player!=right.player or left.relics!=right.relics
+            or left.monsters!=right.monsters or left.potions!=right.potions or left.deck!=right.deck
+            or old['powers']!=new['powers'] or a['roomPhase']!=b['roomPhase'] or a['roomPhase']!='COMBAT'):
+        return False
+    uid=a['driver_receipt']['card_uuid']; ra=a['combat_receipt']; rb=b['combat_receipt']
+    if (a['driver_receipt']['method']!='playCard' or not uid or ra['played_card_uuids'][-1:]!=[uid]
+            or {k:v for k,v in ra.items() if k!='rng'}!={k:v for k,v in rb.items() if k!='rng'}):
+        return False
+    if (new['hand'][:-2]!=old['hand'] or _card_preview_free(new['exhaustPile'][:-1])!=_card_preview_free(old['exhaustPile'])
+            or new['drawPile']!=old['drawPile'] or new['discardPile']!=old['discardPile']):
+        return False
+    cleanup=new['exhaustPile'][-1]
+    if (cleanup['id'],cleanup['uuid'])!=('ForeignInfluence',uid):return False
+    taken,generated=new['hand'][-2:]
+    excluded={c['uuid'] for pile in ('hand','drawPile','discardPile','exhaustPile','masterDeck') for c in old[pile]}
+    excluded.update(c['uuid'] for c in a['cardRewardOptions']);excluded.add(uid)
+    if (not taken['uuid'] or not generated['uuid'] or taken['uuid']==generated['uuid']
+            or taken['uuid'] in excluded or generated['uuid'] in excluded):return False
+    cost=min(0,offer['card']['cost_for_turn']) if offer['free_for_turn'] else offer['card']['cost_for_turn']
+    if (taken['id'],taken['timesUpgraded'],taken['costForTurn'])!=(offer['card']['id'],offer['card']['upgrades'],cost):
+        return False
+    expected=dict(_streams(a));rng=Stream(expected['card_random'])
+    pool=b['combat']['snapshot']['_combat_card_pools']['any']
+    return bool(pool) and generated['id']==pool[rng.bounded(len(pool))] and dict(expected,card_random=rng.state())==_streams(b)
+
+
+def _card_preview_free(cards):
+    # The menu refresh can update cached damage/block previews in place.
+    return [{k:v for k,v in c.items() if k not in ('damage','block')} for c in cards]
+
+
+def _wish_option_applied(before, after, option):
+    """A Wish option applies a power or gold; it is not an obtained deck card."""
+    from .event_receipts import _streams
+    a,b=json.loads(before.raw_json),json.loads(after.raw_json)
+    left,right=before.state,after.state
+    old,new=a['player'],b['player']
+    ra,rb=a['combat_receipt'],b['combat_receipt']
+    uid=a['driver_receipt']['card_uuid']
+    living=lambda rows:[(m.id,m.current_hp,m.max_hp,m.block,m.intent) for m in rows if m.current_hp>0]
+    if (a['driver_receipt']['method']!='playCard' or not uid or ra['played_card_uuids'][-1:]!=[uid]
+            or b['phase']!='PLAYER_TURN' or a['roomPhase']!=b['roomPhase'] or a['roomPhase']!='COMBAT'
+            or left.deck!=right.deck or living(left.monsters)!=living(right.monsters)
+            or left.relics!=right.relics or left.potions!=right.potions
+            or _card_preview_free(old['hand'])!=_card_preview_free(new['hand'])
+            or any(old[k]!=new[k] for k in ('drawPile','discardPile')) or new['exhaustPile'][:-1]!=old['exhaustPile']
+            or {k:v for k,v in ra.items() if k!='rng'}!={k:v for k,v in rb.items() if k!='rng'} or _streams(a)!=_streams(b)):
+        return False
+    wish=new['exhaustPile'][-1]
+    if (wish['id'],wish['uuid'])!=('Wish',uid) or wish['timesUpgraded'] not in (0,1):return False
+    ups=wish['timesUpgraded']
+    before_p={p['id']:p['amount'] for p in old['powers']}
+    after_p={p['id']:p['amount'] for p in new['powers']}
+    power,amount={'BecomeAlmighty':('Strength',3+ups),'LiveForever':('Plated Armor',6+2*ups)}.get(option,(None,0))
+    if power:
+        before_p[power]=before_p.get(power,0)+amount
+        return before_p==after_p and left.player==right.player
+    if option!='FameAndFortune' or before_p!=after_p:return False
+    relics={r.id for r in left.relics}
+    gold=0 if 'Ectoplasm' in relics else 25+5*ups
+    if gold and 'Golden Idol' in relics:gold=gold*5//4
+    hp=5 if gold and 'Bloody Idol' in relics and 'Mark of the Bloom' not in relics else 0
+    return right.player==left.player.model_copy(update={'gold':left.player.gold+gold,
+            'current_hp':min(left.player.max_hp,left.player.current_hp+hp)})
 
 
 def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
@@ -2503,14 +2654,21 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
         elif rtype == "RELIC": applied = consumed and Counter(r.id for r in right.relics)[reward["relic_id"]] > Counter(r.id for r in left.relics)[reward["relic_id"]]
         elif rtype == "POTION": applied = consumed and Counter(p.id for p in right.potions if not p.is_empty)[reward["potion_id"]] > Counter(p.id for p in left.potions if not p.is_empty)[reward["potion_id"]]
     elif kind == "take_card":
-        added = [c for c in right.deck if c.uuid not in _deck(left)]
-        applied = right.screen_type != "CARD_REWARD" and len(added) == 1 and added[0].id == e["card"]["id"] and added[0].upgrades == _acquired_upgrades(left, e["card"]["upgrades"], e["card"]["type"])
+        if json.loads(before.raw_json)['interaction']['card_reward'].get('source_action')=='ChooseOneAction':
+            try:applied=_wish_option_applied(before,after,e['card']['id'])
+            except (KeyError,IndexError,TypeError,ValueError):applied=False
+        else:
+            added = [c for c in right.deck if c.uuid not in _deck(left)]
+            applied = right.screen_type != "CARD_REWARD" and len(added) == 1 and added[0].id == e["card"]["id"] and added[0].upgrades == _acquired_upgrades(left, e["card"]["upgrades"], e["card"]["type"])
     elif kind == "take_combat_card":
         raw=json.loads(before.raw_json)
         source=raw['interaction']['card_reward'].get('source_action')
         driver=json.loads(after.raw_json).get('driver_receipt') or {}
         if source=='CodexAction' and 'combat_card_insertion' in driver:
             applied=_codex_insertion(plan,after,e,driver)
+        elif source=='DiscoveryAction' and 'combat_card_insertion' in driver:
+            try:applied=_discovery_insertion(plan,after,e,driver)
+            except (KeyError,IndexError,TypeError,ValueError):applied=False
         elif source=='ChooseOneColorless':
             from .event_receipts import toolbox_event_pick_receipt
             try:applied=toolbox_event_pick_receipt(before,after,plan.action.native_args[0])
@@ -2526,6 +2684,9 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
             if not applied:
                 try:applied=_discovery_with_cleanup(before,after,e)
                 except (KeyError,IndexError,TypeError,ValueError,AttributeError):applied=False
+            if not applied and source=='ForeignInfluenceAction':
+                try:applied=_foreign_influence_with_dead_branch(before,after,e)
+                except (KeyError,IndexError,TypeError,ValueError):applied=False
     elif kind == "skip_card": applied = right.screen_type != "CARD_REWARD" and right.deck == left.deck and right.player.max_hp == left.player.max_hp
     elif kind == "bowl": applied = right.screen_type != "CARD_REWARD" and right.deck == left.deck and right.player.max_hp == left.player.max_hp + 2
     elif kind == "select":
@@ -2635,23 +2796,29 @@ def verify_effect(plan: ActionPlan, after: InteractionFrame) -> EffectCheck:
         face = [r for r in old.values() if r["face_up"]]
         receipt = b.get("last_flip") or {}; slot = e["slot"]
         same = (right.event is not None and right.event.class_name == "GremlinMatchGame"
-                and left.relics == right.relics and left.potions == right.potions and receipt.get("slot") == slot
+                and left.potions == right.potions and receipt.get("slot") == slot
                 and isinstance(receipt.get("card_id"), str) and slot in old and not old[slot]["face_up"])
         if not face:
-            applied = (same and left.player == right.player and set(new) == set(old) and b["attempts"] == a["attempts"] and b["matched"] == a["matched"]
+            applied = (same and left.relics == right.relics and left.player == right.player and set(new) == set(old) and b["attempts"] == a["attempts"] and b["matched"] == a["matched"]
                        and new[slot]["face_up"] and new[slot]["card_id"] == receipt["card_id"] and left.deck == right.deck
                        and all(new[s] == old[s] for s in old if s != slot))
         elif len(face) == 1:
+            from .event_receipts import CURSE_IDS, card_award_player, curse_awards, curse_award_player
             matched = face[0]["card_id"] == receipt.get("card_id")
             removed = {face[0]["slot"], slot} if matched else set()
-            added = [c for c in right.deck if c.uuid not in _deck(left)]
-            obtained = (len(added) == 1 and added[0].id == receipt["card_id"] and _deck(left).keys() <= _deck(right).keys()) if matched else left.deck == right.deck
-            expected_player=left.player
-            relics={r.id for r in left.relics}
-            if matched and obtained and added[0].type=='CURSE' and 'Darkstone Periapt' in relics:
-                expected_player=left.player.model_copy(update={
-                    'max_hp':left.player.max_hp+6,
-                    'current_hp':left.player.current_hp+(0 if 'Mark of the Bloom' in relics else 6)})
+            expected_player = left.player
+            if matched and receipt["card_id"] in CURSE_IDS:
+                award = curse_awards(left, right, (receipt["card_id"],))
+                obtained = award is not None and right.relics == award[1]
+                if obtained:
+                    expected_player = curse_award_player(left.player, left.relics, len(award[0]))
+            elif matched:
+                added = [c for c in right.deck if c.uuid not in _deck(left)]
+                obtained = (left.relics == right.relics and len(added) == 1 and added[0].id == receipt["card_id"]
+                            and _deck(left).keys() <= _deck(right).keys())
+                expected_player = card_award_player(left.player, left.relics, 1)
+            else:
+                obtained = left.relics == right.relics and left.deck == right.deck
             applied = (same and right.player==expected_player and b["attempts"] == a["attempts"]-1 and b["matched"] == a["matched"]+int(matched)
                        and set(new) == set(old)-removed and all(not r["face_up"] for r in new.values()) and obtained)
     elif kind == "proceed": applied = right.screen_type == "MAP" and right.player.gold == left.player.gold

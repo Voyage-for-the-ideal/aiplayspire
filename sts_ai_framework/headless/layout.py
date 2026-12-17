@@ -13,9 +13,9 @@ def module_path(repo, name):
     return framework/f'headless_{name}.py'
 
 
-def runtime_files(root, native=None):
+def runtime_files(root, native=None, *, repo=None):
     """Hash the actual layout; do not translate paths in archived identities."""
-    repo=root/'repo'
+    repo=root/'repo' if repo is None else repo
     framework=repo/'sts_ai_framework'
     if package_layout(repo):
         modules=(framework/'headless').rglob('*.py')

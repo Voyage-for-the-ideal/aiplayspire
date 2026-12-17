@@ -17,7 +17,8 @@
 using namespace sts;
 namespace bridge {
 struct Session::Cache {
-    std::string owner,profile;bool tacticalOrdering=true; Json expected,identities,pools,attributes;
+    std::string owner,profile;bool tacticalOrdering=true; Json identities,pools,attributes;
+    std::vector<std::uint8_t> expected;
     Json pathContext, expectedProjection;
     int cap=0;long budget=0;
     std::vector<search::Action> path;std::size_t offset=0;
@@ -25,6 +26,31 @@ struct Session::Cache {
 Session::Session(LaneMemoryProbe probe) : state(new Cache{}),laneMemoryReached(std::move(probe)) {}
 Session::~Session() = default;
 namespace {
+constexpr char packedKeyEncoding[]="msgpack-v1";
+
+// JSON transports carry the full MessagePack key, not a digest. Use one
+// canonical padded Base64 spelling so callers can compare it without decoding.
+Json wirePackedKey(const std::vector<std::uint8_t> &bytes) {
+    if(bytes.empty())return nullptr;
+    constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string encoded;
+    encoded.reserve((bytes.size()+2)/3*4);
+    for(std::size_t i=0;i<bytes.size();i+=3) {
+        const bool second=i+1<bytes.size(),third=i+2<bytes.size();
+        const unsigned word=(unsigned(bytes[i])<<16) | (second?unsigned(bytes[i+1])<<8:0) |
+            (third?unsigned(bytes[i+2]):0);
+        encoded.push_back(alphabet[word>>18]);
+        encoded.push_back(alphabet[(word>>12)&63]);
+        encoded.push_back(second?alphabet[(word>>6)&63]:'=');
+        encoded.push_back(third?alphabet[word&63]:'=');
+    }
+    return encoded;
+}
+
+Json debugPackedKey(const std::vector<std::uint8_t> &bytes) {
+    return bytes.empty()?Json():Json::from_msgpack(bytes);
+}
+
 Json layeredPathContext(const Json &snapshot,const std::array<int,5> &targets,bool exactRngSupported=false) {
     if(snapshot.value("is_screen_up",false))return nullptr;
     Json context={{"targets",targets},{"act",snapshot.value("act_num",0)},
@@ -1103,6 +1129,18 @@ Json Session::search(const Json &request) {
         if(cache.owner==request.value("session_id",std::string()))cache=Cache{};
         return {{"supported",true}};
     }
+    const bool packed=request.contains("state_key_encoding");
+    if(packed)require(request.at("state_key_encoding")==packedKeyEncoding,"unknown_state_key_encoding");
+    auto nativeKey=[packed](const BattleContext &b,const std::array<int,5> &sourceOrder) {
+        return packed?wirePackedKey(packedStateKey(b,&sourceOrder)):stateKey(b,&sourceOrder);
+    };
+    auto selectionKey=[packed](const Imported &state) {
+        auto key=gamblerGuardKey(state);
+        return packed && !key.is_null()?wirePackedKey(Json::to_msgpack(key)):std::move(key);
+    };
+    auto markEncoding=[packed](Json &response) {
+        if(packed)response["state_key_encoding"]=packedKeyEncoding;
+    };
     const auto policy=request.value("search_policy",std::string("layered-v1"));
     require(policy=="layered-v1","unknown_search_policy");
     require(request.value("search_mode",std::string("turn"))=="turn","unknown_search_mode");
@@ -1114,10 +1152,14 @@ Json Session::search(const Json &request) {
     auto importedAt=std::chrono::steady_clock::now();
     auto &bc=imported.battle;
     const bool headless=request.at("snapshot").contains("_headless_rng");
-    if(request.value("operation","")=="fingerprint")return {{"supported",true},{"native_key",stateKey(bc,&imported.monsterMap)},
+    if(request.value("operation","")=="fingerprint") {
+        Json response={{"supported",true},{"native_key",nativeKey(bc,imported.monsterMap)},
         {"path_context",layeredPathContext(request.at("snapshot"),imported.monsterMap,headless)},{"projection",projection(imported)},{"exact_rng",exactRngView(bc)},{"selection",gamblerSelection(bc,imported.selectionIdentities,imported.monsterMap,imported.headbuttDefeatedTarget)},
-        {"selection_native_key",gamblerGuardKey(imported)},
+        {"selection_native_key",selectionKey(imported)},
         {"rng_restore_mode",headless?"exact_state":"legacy_counter"}};
+        markEncoding(response);
+        return response;
+    }
     if(request.value("operation","")=="import") return {{"supported",true},{"projection",imported.before},
         {"mechanics",{{"cards_played",bc.player.cardsPlayedThisTurn},{"attacks_played",bc.player.attacksPlayedThisTurn},
         {"skills_played",bc.player.skillsPlayedThisTurn},{"powers_played",bc.powersPlayedThisCombat}}}};
@@ -1213,18 +1255,19 @@ Json Session::search(const Json &request) {
         require(bool(laneMemoryReached),"lane_memory_guard_unavailable");
         memoryLimitReached=[this,laneMemoryLimit]{return laneMemoryReached(laneMemoryLimit);};
     }
-    auto pools=snapshot.value("_combat_card_pools",Json());auto ids=identity(bc,currentIds);auto key=stateKey(bc);auto attributes=cardAttributes(snapshot);
+    auto pools=snapshot.value("_combat_card_pools",Json());auto ids=identity(bc,currentIds);auto key=packedStateKey(bc);auto attributes=cardAttributes(snapshot);
     const auto pathContext=layeredPathContext(snapshot,imported.monsterMap,headless);
     const bool pathReuse= request.value("operation",std::string("search"))=="search" &&
         request.value("reuse_path",true) && !pathContext.is_null();
     const bool reusable=!memoryLimitReached && pathReuse;
     bool hit=reusable && !owner.empty() && cache.owner==owner && cache.profile==profile &&
         cache.tacticalOrdering==tacticalOrdering && cache.pools==pools && cache.cap==cap && cache.budget==budget &&
-        !key.is_null() && key==cache.expected && !ids.is_null() && ids==cache.identities && cache.attributes==attributes && cache.offset<cache.path.size();
+        !key.empty() && key==cache.expected && !ids.is_null() && ids==cache.identities && cache.attributes==attributes && cache.offset<cache.path.size();
     if(hit)hit=cache.pathContext==pathContext && cache.expectedProjection==imported.before &&
         cache.path[cache.offset].isValidAction(bc);
     Json cacheDiff;
-    if(request.value("debug_keys",false) && cache.owner==owner)cacheDiff={{"state",Json::diff(cache.expected,key)},{"identity",Json::diff(cache.identities,ids)}};
+    if(request.value("debug_keys",false) && cache.owner==owner)
+        cacheDiff={{"state",Json::diff(debugPackedKey(cache.expected),debugPackedKey(key))},{"identity",Json::diff(cache.identities,ids)}};
     int expansions=0,duplicates=0;std::string stop="PATH_CACHE";
     TurnSearchResult effort;
     if(!hit) {
@@ -1371,12 +1414,12 @@ Json Session::search(const Json &request) {
     ++cache.offset;
     require(!bc.undefinedBehaviorEvoked,"engine_undefined_behavior");
     bool normal=bc.inputState==InputState::PLAYER_NORMAL && bc.outcome==Outcome::UNDECIDED;
-    cache.expected=normal && !imported.roster.changed?stateKey(bc):Json();cache.identities=identity(bc,currentIds);
+    cache.expected=normal && !imported.roster.changed?packedStateKey(bc):std::vector<std::uint8_t>{};cache.identities=identity(bc,currentIds);
     {
         // A suffix may be useful after moves in the same player turn. Never
         // commit the remainder across an opponent turn, selector or spawn.
         const bool retain=pathReuse && action.getActionType()!=search::ActionType::END_TURN && beforeTurn==bc.turn &&
-            imported.selectionScreen.empty() && !cache.expected.is_null() && !cache.identities.is_null() &&
+            imported.selectionScreen.empty() && !cache.expected.empty() && !cache.identities.is_null() &&
             cache.offset<cache.path.size();
         cache.pathContext=retain?layeredPathContext(snapshot,imported.monsterMap,headless):Json();
         cache.expectedProjection=retain?projection(imported):Json();
@@ -1405,6 +1448,7 @@ Json Session::search(const Json &request) {
         {"cache_hit",hit},{"cached_actions_remaining",cache.path.size()-cache.offset},
         {"search_mode","turn"},{"search_profile",profile},{"search_stop_reason",stop}}},
         {"predicted_outcome",int(bc.outcome)}};
+    markEncoding(response);
     response["metrics"].update(Json{{"search_policy",policy},{"requested_expansions",cap},{"requested_timeout_ms",budget},
         {"segment_length",segment},{"dedup_mode","default"},{"tactical_ordering",tacticalOrdering},{"dedup_checks",effort.dedupChecks},{"dedup_ns",effort.dedupNanos}});
     if(memoryLimitReached)response["metrics"].update(Json{{"lane_memory_soft_limit_bytes",laneMemoryLimit},
@@ -1484,10 +1528,10 @@ Json Session::search(const Json &request) {
                     {"source_uuid",source->second},{"options",options}};
             }
         }
-        response["expected_native_key"]=normal?stateKey(bc,&imported.monsterMap):Json();
+        response["expected_native_key"]=normal?nativeKey(bc,imported.monsterMap):Json();
         response["expected_exact_rng"]=exactRngView(bc);
         response["expected_selection"]=gamblerSelection(bc,currentIds,imported.monsterMap,imported.headbuttDefeatedTarget);
-        response["expected_selection_native_key"]=gamblerGuardKey(imported);
+        response["expected_selection_native_key"]=selectionKey(imported);
         response["expected_card_uuids"]=gamblerCardUuids(bc,currentIds);
         auto stasis=stasisUuids(imported);
         if(!stasis.empty())response["expected_stasis_uuids"]=std::move(stasis);
@@ -1525,7 +1569,7 @@ Json Session::search(const Json &request) {
             const auto &card=b.cards.hand[next.getSourceIdx()];
             const std::string id=getCardStringId(card.id);
             if(id.rfind("Strike_",0)!=0 && id.rfind("Defend_",0)!=0)break;
-            auto guardKey=stateKey(b,&sim.monsterMap);
+            auto guardKey=nativeKey(b,sim.monsterMap);
             if(guardKey.is_null())break;
             const auto uuids=gamblerCardUuids(b,currentIds);
             auto ctx=context;
@@ -1539,7 +1583,7 @@ Json Session::search(const Json &request) {
             catch(const ExecutionTimeout &){break;}
             if(b.undefinedBehaviorEvoked || b.turn!=beforeTurn || b.inputState!=InputState::PLAYER_NORMAL ||
                     b.outcome!=Outcome::UNDECIDED || sim.roster.changed || phase(b)!=oldPhase || identity(b,currentIds).is_null())break;
-            auto afterKey=stateKey(b,&sim.monsterMap);
+            auto afterKey=nativeKey(b,sim.monsterMap);
             if(afterKey.is_null())break;
             Json item={{"supported",true},{"type","COMMAND_LIST"},{"required_native_key",guardKey},{"required_uuids",uuids},
                 {"required_path_context",layeredPathContext(snapshot,sim.monsterMap,headless)},
@@ -1548,6 +1592,7 @@ Json Session::search(const Json &request) {
                 {"expected_card_uuids",gamblerCardUuids(b,currentIds)},{"predicted_outcome",int(b.outcome)},
                 {"metrics",{{"expanded_nodes",0},{"search_ms",0},{"search_stop_reason","GUARDED_SEGMENT"},
                             {"search_policy",policy},{"segment_length",segment},{"requested_expansions",cap},{"requested_timeout_ms",budget}}}};
+            markEncoding(item);
             if(headless)item.update(Json{{"rng_restore_mode","exact_state"},{"expected_exact_rng",exactRngView(b)},
                                        {"unmodelled_rng",response.at("unmodelled_rng")},{"expected_selection",nullptr}});
             if(headless) {

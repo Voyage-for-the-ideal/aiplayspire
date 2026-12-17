@@ -8,7 +8,7 @@ from pathlib import Path
 
 from battle_engine.worker import Worker
 from .collection import iter_episode_records, validate_episode
-from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection
+from .combat import HeadlessCombatBridge, verify_combat_effect, is_native_combat_selection, verify_distilled_foreign_reward
 from .interaction import IroncladInteractionBridge, verify_effect
 
 ROLES = ("IRONCLAD", "THE_SILENT", "DEFECT", "WATCHER")
@@ -25,10 +25,11 @@ def command(method, args):
     raise ValueError("Unknown combat transition")
 
 
-def verify_replay(path, native, *, require_complete=True):
+def verify_replay(path, native, *, require_complete=True, legacy_state_keys=False):
     checked = validate_episode(path, require_complete=require_complete)
-    cpp = Worker(str(native)); combat = HeadlessCombatBridge(); menus = IroncladInteractionBridge(characters=ROLES)
-    header = before = transition = None; counts = {"combat": 0, "menu": 0}
+    cpp = Worker(str(native), packed_keys=not legacy_state_keys)
+    combat = HeadlessCombatBridge(); menus = IroncladInteractionBridge(characters=ROLES)
+    header = previous = before = transition = None; counts = {"combat": 0, "menu": 0}
     try:
         for row in iter_episode_records(path):
             if row["type"] == "header": header = row
@@ -55,10 +56,13 @@ def verify_replay(path, native, *, require_complete=True):
                         plan = menus.prepare(frame, matches[0].api_action)
                         after = menus.observe_outcome(row["state"], run_id=run, sequence=row["sequence"],combat=combat,
                             import_snapshot=lambda s:cpp.execute({'operation':'fingerprint','snapshot':s},1000))
-                        effect = verify_effect(plan, after).status; family = "menu"
+                        effect = verify_distilled_foreign_reward(previous,before,row,method,args,run_id=run,worker=cpp)
+                        if effect is None:
+                            effect = verify_effect(plan, after).status
+                        family = "menu"
                     if effect != "APPLIED": raise ValueError(f"Replay effect failed at sequence {row['sequence']}: {method}: {effect}")
                     counts[family] += 1
-                before = row; transition = None
+                previous,before = before,row; transition = None
         if sum(counts.values()) != checked["transitions"]: raise ValueError("Replay transition count mismatch")
     finally:
         cpp.close()
@@ -72,10 +76,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--allow-censored", action="store_true")
+    p.add_argument("--legacy-state-keys", action="store_true", help="Use JSON state keys with an older native worker")
     p.add_argument("episodes", type=Path, nargs="+")
     args = p.parse_args(argv)
     for path in args.episodes:
-        print(json.dumps({"path": str(path), **verify_replay(path, args.native, require_complete=not args.allow_censored)}, ensure_ascii=False), flush=True)
+        print(json.dumps({"path": str(path), **verify_replay(path, args.native, require_complete=not args.allow_censored,
+            legacy_state_keys=args.legacy_state_keys)}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__": main()

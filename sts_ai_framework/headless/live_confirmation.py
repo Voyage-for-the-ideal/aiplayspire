@@ -143,7 +143,7 @@ class Confirmation:
             resources['sampled_cpu_seconds']=max(resources['sampled_cpu_seconds'],value['cpu_seconds']-cpu_start)
             resources.update(elapsed_seconds=time.time()-started,ended_unix=time.time())
         try:
-            self.collector.policy.begin_episode();engine=Worker(self.collector.launcher);cpp=Worker(self.collector.native)
+            self.collector.policy.begin_episode();engine=Worker(self.collector.launcher);cpp=Worker(self.collector.native,packed_keys=True)
             boot=require(engine.execute({'operation':'state'},15000))
             current=require(engine.execute({'operation':'new_run','expected_state_token':boot['state_token'],
                                            'seed':item['seed'],'character':item['role'],'ascension':10},15000))

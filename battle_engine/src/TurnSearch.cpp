@@ -187,8 +187,7 @@ int priority(const BattleContext &b,const SA &a) {
     return p*1000-sts::search::Expert::getPlayOrdering(c.id);
 }
 namespace {
-// Both writers consume the same fields in the same order. The packed writer is
-// search-only: fingerprint/replay callers still use the structured JSON key.
+// Both writers consume the same physical or source-ordered fields.
 struct JsonKey {
     Json out=Json::array();
     template<class T> void value(T v) {out.push_back(v);}
@@ -380,13 +379,13 @@ Json stateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
     writeStateKey(writer,b,sourceOrder);
     return std::move(writer.out);
 }
-std::vector<std::uint8_t> packedStateKey(const BattleContext &b) {
+std::vector<std::uint8_t> packedStateKey(const BattleContext &b,const std::array<int,5> *sourceOrder) {
     if(!stableKey(b))return {};
     StateBytes bytes;
     bytes.reserve(512);
     bytes.resize(3); // The top-level count depends on runtime statuses and slots.
     PackedKey writer{bytes};
-    writeStateKey(writer,b,nullptr);
+    writeStateKey(writer,b,sourceOrder);
     assert(writer.count<=0xffff);
     if(writer.count<16) {
         bytes[0]=static_cast<std::uint8_t>(0x90+writer.count);
